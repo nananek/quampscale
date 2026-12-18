@@ -1,0 +1,11 @@
+# Alpine Linux cloud image の更新検知用設定。
+# `nvchecker -c nvchecker.toml` で新しい Version / revision を検知できる。
+# 検知後は internal/image/image.go の Version / Filename / URL / SHA512 を更新する。
+[alpine-cloud-image]
+source = "regex"
+url = "https://dl-cdn.alpinelinux.org/alpine/latest-stable/releases/cloud/"
+# x86_64 の cloudinit 版だけを対象にする (-metal- や他アーキテクチャを除く)。
+regex = '(?<=alpine-)[0-9]+\.[0-9]+\.[0-9]+-x86_64-cloudinit-r[0-9]+(?=\.qcow2[<"])'
+# 3.25.1-x86_64-cloudinit-r0 を 3.25.1.post0 にして version 比較できる形にする。
+from_pattern = '-x86_64-cloudinit-r([0-9]+)'
+to_pattern = '.post\1'

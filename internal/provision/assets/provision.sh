@@ -10,7 +10,7 @@ TTY=/dev/ttyS0
 log() {
     line="[quampscale] $*"
     printf '%s\n' "$line" >> "$LOG"
-    printf '%s\n' "$line" > "$TTY" 2>/dev/null || true
+    printf '%s\n' "$line" | tr -d '\000-\010\013-\037\177' > "$TTY" 2>/dev/null || true
 }
 
 run() {
@@ -22,7 +22,7 @@ run() {
     else
         rc=$?
         log "失敗 ($rc): $desc"
-        tail -n 30 "$LOG" > "$TTY" 2>/dev/null || true
+        tail -n 30 "$LOG" 2>/dev/null | tr -d '\000-\010\013-\037\177' > "$TTY" 2>/dev/null || true
         exit "$rc"
     fi
 }
@@ -55,6 +55,12 @@ run "パッケージ一覧を更新" apk update
 run "必要パッケージを導入" apk add --no-cache \
     bash ca-certificates curl git nftables nftables-openrc openresolv \
     openssh tailscale tailscale-openrc
+
+# ベースイメージやパッケージに含まれる setuid/setgid バイナリ (doas, mount, su,
+# traceroute 等) は euid 0 / egid 0 で動き、agent の skuid 制限を迂回したり
+# root 昇格の足がかりになる。この VM の agent には不要なので権限を落とす。
+find / -xdev -type f \( -perm -4000 -o -perm -2000 \) \
+    -exec chmod u-s,g-s {} \; 2>/dev/null || true
 
 # agent ユーザーの準備
 if ! grep -q '^agent:' /etc/passwd; then
@@ -94,7 +100,7 @@ chmod 0644 /etc/ssh/sshd_config.d/00-quampscale.conf
 ssh-keygen -A >> "$LOG" 2>&1 || true
 if ! sshd -t >> "$LOG" 2>&1; then
     log "sshd の設定検査に失敗"
-    tail -n 30 "$LOG" > "$TTY" 2>/dev/null || true
+    tail -n 30 "$LOG" 2>/dev/null | tr -d '\000-\010\013-\037\177' > "$TTY" 2>/dev/null || true
     exit 1
 fi
 rc-update add sshd default >> "$LOG" 2>&1 || true
@@ -156,12 +162,13 @@ for f in /var/log/messages /var/log/cloud-init-output.log /var/log/tailscaled.lo
     touch "$f" 2>/dev/null || true
 done
 printf '\n[quampscale] シリアルコンソールへのログ出力を開始した\n' > "$TTY"
-exec tail -n 0 -F \
+# guest のログに含まれる端末制御文字でホスト端末を操作されないよう除去する。
+tail -n 0 -F \
     /var/log/messages \
     /var/log/cloud-init-output.log \
     /var/log/tailscaled.log \
     /var/log/tailscale-up.log \
-    /var/log/quampscale-provision.log > "$TTY" 2>&1
+    /var/log/quampscale-provision.log 2>&1 | tr -d '\000-\010\013-\037\177' > "$TTY"
 EOF
 chmod 0755 /usr/local/bin/quampscale-logs
 
@@ -252,7 +259,7 @@ if [ -x /etc/quampscale/init-agent.sh ]; then
     else
         rc=$?
         log "初期化スクリプト失敗 ($rc)"
-        tail -n 30 "$LOG" > "$TTY" 2>/dev/null || true
+        tail -n 30 "$LOG" 2>/dev/null | tr -d '\000-\010\013-\037\177' > "$TTY" 2>/dev/null || true
         exit "$rc"
     fi
 fi

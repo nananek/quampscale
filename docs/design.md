@@ -55,6 +55,7 @@ table inet quampscale {
 - MagicDNS (`100.100.100.100`) は `100.64.0.0/10` に含まれる。Tailscale の DNS 設定は `openresolv` 経由で行う。
 - 入力側は `tailscale0` 以外から SSH (22) を落とす。`eth0` で張られた SSH セッションを `agent` が引き継いでも、シリアルや LAN 経由で外部へ出る経路にはならない。
 - root で動く `tailscaled` と `sshd` は制限対象外。`tailscaled` は参加と WireGuard/DERP のために `eth0` を使う。
+- ベースイメージやパッケージに含まれる setuid/setgid バイナリはプロビジョニング時に権限を落とす。setuid-root で動く `traceroute` などは、作成するソケットの UID が 0 になり `meta skuid 1000` に一致しないため、そのままだと通信制限を迂回する。
 - ローカルの UNIX ドメインソケットや、root サービスがすでに持っているファイル記述子はこのルールでは扱わない。VM 内の root 権限を奪われた場合は境界が破れる前提で、ホスト側の QEMU サンドボックスと 9p の公開範囲で影響を抑える。
 
 ## ユーザーとファイルシステム
@@ -69,7 +70,7 @@ table inet quampscale {
 - ベースイメージは `https://cdn.alpinelinux.org/v3.25/releases/cloud/alpine-3.25.1-x86_64-cloudinit-r0.qcow2` を取得し、SHA-512 をコード内の固定値と照合する。取得物は `~/.cache/quampscale/` に置く。
 - `ts_authkey` は cloud-init の `write_files` で `/etc/quampscale/tailscale-authkey` (0600, root) に置き、`tailscale up --auth-key=file:...` で使う。成功後に削除する。指定しない場合は `tailscale up` が標準出力に認証 URL を出すので、`quampscale-logs` 経由でコンソールに表示される。
 - Tailscale ノードには `ts_tags` を `--advertise-tags` として渡し、`--accept-dns=true` で MagicDNS を使う。tailnet の ACL 側でそのタグを付けられること、およびタグ付きノードから目的のノードへ許可されていることが前提。
-- Alpine には systemd/journald がないため、`serial-getty` 相当の cloud-getty を止めたうえで、`quampscale-logs` がログファイル群を `ttyS0` へ `tail -F` する。kernel と OpenRC の起動ログはそのままシリアルに出る。
+- Alpine には systemd/journald がないため、`serial-getty` 相当の cloud-getty を止めたうえで、`quampscale-logs` がログファイル群を `ttyS0` へ `tail -F` する。kernel と OpenRC の起動ログはそのままシリアルに出る。agent が書き込めるログは端末制御文字 (C0 制御文字) を除いてからシリアルへ出す。
 - 初回の `apk` より前に IPv4 の default route が付くのを待つ。Alpine cloud image の dhcpcd は QEMU user networking で数秒かかることがあるため。
 
 ## 初期化スクリプト
@@ -79,6 +80,6 @@ table inet quampscale {
 ## 既知の制限
 
 - 起動ごとに使い捨てで、状態は永続化しない。永続化が必要ならホスト側の 9p マウントを使う。
-- ベースイメージの更新は手動。Alpine のリリースや cloud image のリビジョンを上げるときは、`internal/image/image.go` の URL・ファイル名・SHA-512 を更新して作り直す。
+- ベースイメージの更新は手動。Alpine のリリースや cloud image のリビジョンを上げるときは、`internal/image/image.go` の URL・ファイル名・SHA-512 を更新して作り直す。更新の検知には `nvchecker.toml` を使う。
 - シリアルコンソールにログインプロンプトは出さない。ログインは tailnet 経由の SSH のみで、トラブル時はコンソールログを読む。
 - ホスト側ユーザーが uid 1000 でない場合、9p 上の所有者とゲストの `agent` (1000) がずれる。その場合はホスト側の所有権・権限で調整する。
