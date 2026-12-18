@@ -1,0 +1,60 @@
+# 技術選定の記録
+
+日付: 2026-12-19
+
+## 言語と配布物
+
+- **採用: Go (CGO_ENABLED=0 の静的バイナリ、単一コマンド `quampscale`)**。quagent と同じ言語・ビルド規約に揃える。HTTP 取得、YAML、QEMU 起動、seed ISO 作成を 1 バイナリで扱える。
+- **却下: Rust / C**。この規模ではビルド環境と依存管理の手間が増える。C は YAML と HTTP の扱いが重くなる。
+- **却下: コンテナイメージ (distroless 等)**。ホストの `/dev/kvm`、`qemu-system-x86_64`、`qemu-img`、`xorriso` と対話的なシリアル標準入出力が必要で、コンテナ化しても隔離上の利点がない。バイナリ自体は静的リンクで配布する。
+- 依存は `gopkg.in/yaml.v3` のみ。設定ファイルの未知フィールドを拒否するために `KnownFields` を使う。
+
+## ベースディストリ
+
+比較した x86_64 cloud image のサイズ（2026-12 時点の配布物）:
+
+| 候補 | サイズ | 特徴 |
+| --- | --- | --- |
+| Alpine 3.25.1 tiny cloud | 101 MiB | 最小。tiny-cloud ベースで、標準の cloud-init `#cloud-config` との互換範囲を別途確認する必要がある |
+| Alpine 3.25.1 cloudinit cloud | 164 MiB | 標準の cloud-init 26.2.1 入り。Alpine の virt カーネル、`tailscale` / `tailscale-openrc` パッケージあり。OpenRC、musl |
+| Debian 13 genericcloud | 326 MiB | systemd + journald + cloud-init。Tailscale は Debian 標準リポジトリにないため別途導入が必要 |
+| Arch Linux cloudimg | 543 MiB | systemd + cloud-init。rolling 更新。quagent と同じだが大きい |
+
+- **採用: Alpine 3.25.1 cloudinit cloudimage (x86_64)**。最小級のサイズで、cloud-init の `#cloud-config` をそのまま使え、Tailscale と OpenRC サービスが Alpine のリポジトリから入る。Landlock/seccomp を採用しないため、musl やカーネル機能の制約も問題にならない。
+- **却下: tiny cloud 版**。101 MiB と小さいが、bootstrap が tiny-cloud で、今回使う `bootcmd` / `users` / `write_files` / `runcmd` の互換確認が追加で必要になる。
+- **却下: Debian 13 / Arch**。systemd と journalctl は便利だが、イメージが 2〜3 倍以上大きい。journald がなくてもログはシリアルへ流せるので、サイズを優先した。
+- 更新は unattended-upgrades を入れず、ベースイメージの URL・ファイル名・SHA-512 のピン留めを上げて作り直す。固定 SHA-512 は `internal/image/image.go` に置く。
+
+## ネットワーク制限
+
+- **採用: ゲスト内 nftables の uid マッチ (`meta skuid`) + 出力インターフェース `tailscale0` + tailnet 宛先範囲に限定**。`agent` のソケット出力を tailnet だけに通し、LAN / WAN / loopback を落とす。SSH は非 `tailscale0` からの 22 番を入力側で落とす。
+- **却下: Landlock のネットワーク制限**。TCP の bind/connect をポート番号で絞るだけで、インターフェースや宛先 IP を指定できず、UDP/ICMP も対象外。
+- **却下: seccomp だけでインターフェース制限**。syscall 番号と引数の値しか見られず、`sockaddr` の中身や出力インターフェースを判定できない。
+- **却下: ネットワーク名前空間 + veth + tailscale の再配置**。この用途では veth と DNS の受け渡しが複雑になり、nftables の uid マッチで十分な水準の制限が得られる。
+- root の `tailscaled` と `sshd` は制限しない。`agent` は root 権限を持たない前提で、root 権限を奪われた場合は制限を回避される脅威モデルとする。
+
+## Landlock / seccomp
+
+- **採用: 使わない**。隔離の主体は VM 境界、非特権ユーザー、nftables、Tailscale ACL に置く。
+- Landlock の書き込み制限は、非 root の DAC とホームディレクトリの権限でほぼ同じことが成り立つ。書き込み先を増やすたびにゲスト内の設定ファイルを増やし、ツールの互換性を下げる。
+- seccomp の危険 syscall 拒否は非 root では元から権限がないものが多く、AF_VSOCK 遮断も QEMU が vsock デバイスを付けない構成では不要。syscall 名の denylist が壊すツール (コンテナ、`io_uring` など) のほうがリスクになる。
+- 将来、VM 内の untrusted code を強く想定するなら、seccomp の危険 syscall 拒否と Landlock の書き込み先限定を追加する余地はある。
+
+## ユーザーと 9p
+
+- **採用: イメージの `alpine` (uid 1000) を cloud-init `bootcmd` で削除し、`agent` を uid/gid 1000 で作る**。ホスト側ユーザー (uid 1000) と 9p 上のファイル所有者を揃え、Docker の bind mount に近い感覚で読み書きできる。
+- **採用: `security_model=mapped-xattr`**。QEMU を非特権ユーザーで動かしたまま 9p を提供する。`passthrough` は QEMU にホストファイルの chown 権限が必要になる。
+- **採用: `read_only: true` は QEMU の `readonly=on` とゲストの `ro` マウントの二重**。どちらか一方の設定漏れで読み取り専用の意図が破れないようにする。
+- **却下: ホストディレクトリを 9p で常時公開**。`conf.yml` の `mounts` に書いたディレクトリだけを公開する。
+
+## ログとシリアルコンソール
+
+- Alpine は systemd/journald を持たないため、**cloud-getty を止めて `/etc/inittab` の `ttyS0`/`tty1` getty を無効化し、`quampscale-logs` がログファイルを `ttyS0` に `tail -F` する**。コンソールには kernel / OpenRC の起動ログ、cloud-init 出力、tailscaled、tailscale up の認証 URL、プロビジョニングログが流れる。
+- **却下: Debian systemd の journalctl をそのまま使う**。イメージサイズが倍以上になり、Tailscale も別リポジトリから入れる必要がある。
+- **採用: quampscale の標準出力を QEMU のシリアル (`-serial stdio`) に直結**。ホスト側にログファイルを残さず、端末でそのまま読める。残したい場合はシェルのリダイレクトで保存する。
+
+## 初期化スクリプトと tailscale
+
+- **採用: `init_scripts` を 1 つの bash スクリプトにまとめ、root 所有 0755 で置き、`su` で `agent` になって実行**。`HOME=/home/agent`、`/home/agent` をカレントにし、`set -euo pipefail` を付ける。
+- **採用: `ts_authkey` はゲストの 0600 ファイル経由で `tailscale up --auth-key=file:...` に渡し、成功後に削除**。コマンドライン引数や環境変数に載せない。未設定なら認証 URL をコンソールに出す。
+- **採用: Tailscale は `--accept-dns=true` とし、タグは `conf.yml` の `ts_tags` で指定する**。DNS は `openresolv` で設定する。ACL で指定したタグを付与できる権限が必要。

@@ -1,0 +1,37 @@
+# quampscale 設定ファイルの例。
+# 起動: quampscale /path/to/conf.yml
+
+# 必須: agent ユーザーに SSH させる公開鍵 (1 つ以上、文字列またはリスト)。
+agent_authorized_keys:
+  - ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI... agent@example
+
+# 任意: VM の hostname / Tailscale ノード名 (既定: quampscale)。
+# hostname: camp
+
+# 任意: Tailscale でノードに付けるタグ。tailnet の ACL で付与権限が必要。
+# ts_tags:
+#   - tag:example
+
+# 任意: Tailscale auth key。未設定なら起動ログに認証 URL を出し、
+# ブラウザでログインする。設定した場合は起動時に自動で参加する。
+# ts_authkey: tskey-auth-...
+
+# 任意: リソース (既定値)。
+# cpus: 2
+# memory_mib: 2048
+# disk_gib: 10
+
+# 任意: ホストのディレクトリを 9p で VM にマウントする (docker-compose の volumes 風)。
+# source は ~ や相対パス (conf.yml からの相対) も使える。target は VM 内の絶対パス。
+# マップ形式と "source:target[:ro|:rw]" の短縮記法の両方に対応。
+# mounts:
+#   - source: ~/share/camp
+#     target: /home/agent/share
+#   - ~/readonly-data:/home/agent/readonly-data:ro
+
+# 任意: 初回起動時に agent ユーザーとして実行する bash の断片 (リスト)。
+# init_scripts:
+#   - |
+#     cat > "$HOME/README.md" <<'EOF'
+#     # camp
+#     EOF

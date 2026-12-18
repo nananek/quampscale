@@ -1,0 +1,61 @@
+#cloud-config
+# quampscale が conf.yml から生成する Alpine cloud-init user-data。
+hostname: {{ .Hostname }}
+preserve_hostname: false
+manage_etc_hosts: true
+
+ssh_pwauth: false
+disable_root: true
+
+# イメージに焼かれている alpine (uid 1000) を消し、agent を uid/gid 1000 で
+# 作る。ホスト側 (uid 1000) の 9p マウントと所有者を揃えるため。
+bootcmd:
+  - [sh, -c, "sed -i '/^alpine:/d' /etc/passwd /etc/shadow /etc/group; rm -rf /home/alpine"]
+
+users:
+  - name: agent
+    gecos: agent
+    shell: /bin/bash
+    lock_passwd: false
+    passwd: "*"
+    groups: []
+    ssh_authorized_keys:
+{{- range .Keys }}
+      - {{ quote . }}
+{{- end }}
+
+write_files:
+  - path: /usr/local/sbin/quampscale-provision.sh
+    permissions: '0755'
+    owner: root:root
+    content: |
+{{ indent .ProvisionScript 6 }}
+{{- if .TSAuthKey }}
+  - path: /etc/quampscale/tailscale-authkey
+    permissions: '0600'
+    owner: root:root
+    content: "{{ .TSAuthKey }}"
+{{- end }}
+{{- if .TSTags }}
+  - path: /etc/quampscale/tailscale-tags
+    permissions: '0644'
+    owner: root:root
+    content: "{{ .TSTags }}"
+{{- end }}
+{{- if .MountScript }}
+  - path: /usr/local/sbin/quampscale-mounts.sh
+    permissions: '0755'
+    owner: root:root
+    content: |
+{{ indent .MountScript 6 }}
+{{- end }}
+{{- if .InitScript }}
+  - path: /etc/quampscale/init-agent.sh
+    permissions: '0755'
+    owner: root:root
+    content: |
+{{ indent .InitScript 6 }}
+{{- end }}
+
+runcmd:
+  - [sh, /usr/local/sbin/quampscale-provision.sh]

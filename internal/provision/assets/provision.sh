@@ -1,0 +1,269 @@
+#!/bin/sh
+# quampscale の初回起動プロビジョニング (Alpine cloud image 上で root で実行される)。
+set -eu
+
+LOG=/var/log/quampscale-provision.log
+: > "$LOG"
+TTY=/dev/ttyS0
+[ -c "$TTY" ] || TTY=/dev/console
+
+log() {
+    line="[quampscale] $*"
+    printf '%s\n' "$line" >> "$LOG"
+    printf '%s\n' "$line" > "$TTY" 2>/dev/null || true
+}
+
+run() {
+    desc=$1
+    shift
+    log "$desc"
+    if "$@" >> "$LOG" 2>&1; then
+        return 0
+    else
+        rc=$?
+        log "失敗 ($rc): $desc"
+        tail -n 30 "$LOG" > "$TTY" 2>/dev/null || true
+        exit "$rc"
+    fi
+}
+
+# serial-getty (cloud-getty が ttyS0 / tty1 に置く getty) を止める。
+log "serial getty を無効化する"
+rc-service cloud-getty stop >> "$LOG" 2>&1 || true
+rc-update del cloud-getty default >> "$LOG" 2>&1 || true
+if [ -f /etc/inittab ]; then
+    sed -i -E '/^(ttyS0|tty1)::respawn:\/sbin\/getty/d; /^# BEGIN cloud-getty$/d; /^# END cloud-getty$/d' /etc/inittab
+    kill -HUP 1 >> "$LOG" 2>&1 || true
+fi
+
+# cloud-init は DHCP の完了前に runcmd を始めることがあるので、IPv4 の
+# default route が付くまで待ってから apk を叩く (QEMU の slirp でも数秒かかる)。
+i=0
+while [ "$i" -lt 60 ]; do
+    if ip route 2>/dev/null | grep -q '^default '; then
+        break
+    fi
+    sleep 1
+    i=$((i + 1))
+done
+if ! ip route 2>/dev/null | grep -q '^default '; then
+    log "IPv4 の default route が付かない"
+    exit 1
+fi
+
+run "パッケージ一覧を更新" apk update
+run "必要パッケージを導入" apk add --no-cache \
+    bash ca-certificates curl git nftables nftables-openrc openresolv \
+    openssh tailscale tailscale-openrc
+
+# agent ユーザーの準備
+if ! grep -q '^agent:' /etc/passwd; then
+    log "agent ユーザーが存在しない"
+    exit 1
+fi
+agent_uid=$(id -u agent)
+agent_group=$(id -gn agent)
+passwd -u agent >> "$LOG" 2>&1 || true
+if [ -f /home/agent/.ssh/authorized_keys ]; then
+    chown -R agent:"$agent_group" /home/agent/.ssh >> "$LOG" 2>&1 || true
+    chmod 0700 /home/agent/.ssh
+    chmod 0600 /home/agent/.ssh/authorized_keys
+else
+    log "警告: /home/agent/.ssh/authorized_keys が無い"
+fi
+log "agent ユーザー: uid=$agent_uid group=$agent_group"
+
+install -d -m 0755 /etc/quampscale
+
+# sshd: agent のみ公開鍵で受け付ける
+install -d -m 0755 /etc/ssh/sshd_config.d
+cat > /etc/ssh/sshd_config.d/00-quampscale.conf <<'EOF'
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitRootLogin no
+AllowUsers agent
+PubkeyAuthentication yes
+PermitEmptyPasswords no
+AllowTcpForwarding no
+AllowAgentForwarding no
+AllowStreamLocalForwarding no
+PermitTunnel no
+X11Forwarding no
+EOF
+chmod 0644 /etc/ssh/sshd_config.d/00-quampscale.conf
+ssh-keygen -A >> "$LOG" 2>&1 || true
+if ! sshd -t >> "$LOG" 2>&1; then
+    log "sshd の設定検査に失敗"
+    tail -n 30 "$LOG" > "$TTY" 2>/dev/null || true
+    exit 1
+fi
+rc-update add sshd default >> "$LOG" 2>&1 || true
+rc-service sshd restart >> "$LOG" 2>&1 || rc-service sshd start >> "$LOG" 2>&1 || true
+
+# syslog: /var/log/messages をログストリームでも拾えるようにする
+if [ -x /etc/init.d/syslog ]; then
+    rc-update add syslog default >> "$LOG" 2>&1 || true
+    rc-service syslog start >> "$LOG" 2>&1 || true
+fi
+if [ -x /etc/init.d/klogd ]; then
+    rc-update add klogd default >> "$LOG" 2>&1 || true
+    rc-service klogd start >> "$LOG" 2>&1 || true
+fi
+
+# nftables: agent の通信を tailscale0 (tailnet 宛て) だけに限る。
+# sshd への非 tailscale0 からの接続も落とし、eth0 経由で張られた
+# セッションの継承 fd を通信経路に使えないようにする。
+cat > /etc/quampscale/nftables.nft <<EOF
+table inet quampscale {
+  chain output {
+    type filter hook output priority filter; policy accept;
+    meta skuid $agent_uid oifname "tailscale0" ip daddr 100.64.0.0/10 accept
+    meta skuid $agent_uid oifname "tailscale0" ip6 daddr fd7a:115c:a1e0::/48 accept
+    meta skuid $agent_uid counter drop
+  }
+  chain input {
+    type filter hook input priority filter; policy accept;
+    iifname != "tailscale0" tcp dport 22 counter drop
+  }
+}
+EOF
+chmod 0644 /etc/quampscale/nftables.nft
+
+cat > /etc/init.d/quampscale-firewall <<'EOF'
+#!/sbin/openrc-run
+description="quampscale agent firewall"
+
+start() {
+    ebegin "quampscale firewall を読み込む"
+    nft -f /etc/quampscale/nftables.nft
+    eend $?
+}
+
+stop() {
+    ebegin "quampscale firewall を外す"
+    nft delete table inet quampscale 2>/dev/null
+    eend 0
+}
+EOF
+chmod 0755 /etc/init.d/quampscale-firewall
+
+# ttyS0 にログを流す。serial getty は無効化済みなので ttyS0 は自由に使える。
+cat > /usr/local/bin/quampscale-logs <<'EOF'
+#!/bin/sh
+TTY=/dev/ttyS0
+[ -c "$TTY" ] || TTY=/dev/console
+for f in /var/log/messages /var/log/cloud-init-output.log /var/log/tailscaled.log /var/log/tailscale-up.log /var/log/quampscale-provision.log; do
+    touch "$f" 2>/dev/null || true
+done
+printf '\n[quampscale] シリアルコンソールへのログ出力を開始した\n' > "$TTY"
+exec tail -n 0 -F \
+    /var/log/messages \
+    /var/log/cloud-init-output.log \
+    /var/log/tailscaled.log \
+    /var/log/tailscale-up.log \
+    /var/log/quampscale-provision.log > "$TTY" 2>&1
+EOF
+chmod 0755 /usr/local/bin/quampscale-logs
+
+cat > /etc/init.d/quampscale-logs <<'EOF'
+#!/sbin/openrc-run
+description="quampscale log stream to serial console"
+
+command="/usr/local/bin/quampscale-logs"
+command_background="yes"
+pidfile="/run/quampscale-logs.pid"
+
+depend() {
+    after syslog
+}
+EOF
+chmod 0755 /etc/init.d/quampscale-logs
+
+# Tailscale: daemon は root で tailscale0 を作り、agent はその外へ出られない。
+cat > /usr/local/bin/quampscale-tailscale-up <<'EOF'
+#!/bin/bash
+set -u
+LOG=/var/log/tailscale-up.log
+log() { printf '[quampscale] %s\n' "$*" >> "$LOG"; }
+for _ in $(seq 1 60); do
+    [ -S /run/tailscale/tailscaled.sock ] && break
+    sleep 1
+done
+host="$(hostname -s 2>/dev/null || hostname)"
+args=(up "--hostname=$host" --accept-dns=true)
+if [ -s /etc/quampscale/tailscale-tags ]; then
+    args+=("--advertise-tags=$(cat /etc/quampscale/tailscale-tags)")
+fi
+if [ -s /etc/quampscale/tailscale-authkey ]; then
+    args+=(--auth-key="file:/etc/quampscale/tailscale-authkey")
+fi
+log "起動: tailscale ${args[*]}"
+{
+    tailscale "${args[@]}"
+} >> "$LOG" 2>&1
+rc=$?
+if [ "$rc" -eq 0 ]; then
+    if [ -f /etc/quampscale/tailscale-authkey ]; then
+        rm -f /etc/quampscale/tailscale-authkey
+        log "authkey を削除した"
+    fi
+    log "tailscale up 完了"
+else
+    log "tailscale up 失敗 (exit $rc)"
+fi
+exit "$rc"
+EOF
+chmod 0755 /usr/local/bin/quampscale-tailscale-up
+
+cat > /etc/init.d/quampscale-tailscale-up <<'EOF'
+#!/sbin/openrc-run
+description="quampscale tailscale up"
+
+command="/usr/local/bin/quampscale-tailscale-up"
+command_background="yes"
+pidfile="/run/quampscale-tailscale-up.pid"
+
+depend() {
+    need net
+    after tailscale
+    after quampscale-logs
+}
+EOF
+chmod 0755 /etc/init.d/quampscale-tailscale-up
+
+rc-update add tailscale default >> "$LOG" 2>&1 || true
+rc-update add quampscale-firewall default >> "$LOG" 2>&1 || true
+rc-update add quampscale-logs default >> "$LOG" 2>&1 || true
+rc-update add quampscale-tailscale-up default >> "$LOG" 2>&1 || true
+
+log "tailscaled を起動する"
+run "tailscaled を起動" rc-service tailscale restart
+# tailscale0 ができてから firewall を読む
+run "firewall を読み込む" rc-service quampscale-firewall restart
+
+# 9p マウントと agent の初期化スクリプト (conf.yml から生成されたもの)。
+if [ -x /usr/local/sbin/quampscale-mounts.sh ]; then
+    run "9p マウントを設定" /usr/local/sbin/quampscale-mounts.sh
+fi
+if [ -x /etc/quampscale/init-agent.sh ]; then
+    log "初期化スクリプトを agent として実行する"
+    if su -s /bin/bash -c 'export HOME=/home/agent; cd /home/agent; exec /etc/quampscale/init-agent.sh' agent >> "$LOG" 2>&1; then
+        log "初期化スクリプト完了"
+    else
+        rc=$?
+        log "初期化スクリプト失敗 ($rc)"
+        tail -n 30 "$LOG" > "$TTY" 2>/dev/null || true
+        exit "$rc"
+    fi
+fi
+
+if rc-service quampscale-logs restart >> "$LOG" 2>&1; then
+    sleep 1
+    # ここから先はログサービスが /var/log/quampscale-provision.log を ttyS0 へ流す。
+    TTY=/dev/null
+else
+    log "警告: ログ出力サービスを起動できない"
+fi
+log "tailscale up を開始する (認証 URL はこのログに出る)"
+rc-service quampscale-tailscale-up restart >> "$LOG" 2>&1 || true
+log "provision 完了"
