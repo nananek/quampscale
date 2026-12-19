@@ -35,3 +35,11 @@ agent_authorized_keys:
 #     cat > "$HOME/README.md" <<'EOF'
 #     # camp
 #     EOF
+
+# 任意: ホスト側 vsock プロキシで実 bearer を差し替える許可サイト。
+# guest からは http://127.0.0.1:18080/<name>/... へ
+# Authorization: Bearer REPLACE_HERE を付けて送る。実 bearer は guest に渡らない。
+# bearer_proxies:
+#   - name: example
+#     target: https://api.example.com
+#     bearer: "実際のトークン"

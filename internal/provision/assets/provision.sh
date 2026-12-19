@@ -54,7 +54,7 @@ fi
 run "パッケージ一覧を更新" apk update
 run "必要パッケージを導入" apk add --no-cache \
     bash ca-certificates curl git nftables nftables-openrc openresolv \
-    openssh tailscale tailscale-openrc
+    openssh socat tailscale tailscale-openrc
 
 # ベースイメージやパッケージに含まれる setuid/setgid バイナリ (doas, mount, su,
 # traceroute 等) は euid 0 / egid 0 で動き、agent の skuid 制限を迂回したり
@@ -116,15 +116,20 @@ if [ -x /etc/init.d/klogd ]; then
     rc-service klogd start >> "$LOG" 2>&1 || true
 fi
 
-# nftables: agent の通信を tailscale0 (tailnet 宛て) だけに限る。
+# nftables: agent の IPv4/IPv6 出力は原則すべて落とす。agent は直接外部や
+# tailnet へ出ず、bearer プロキシを設定したときだけ guest loopback の入口を許可する。
 # sshd への非 tailscale0 からの接続も落とし、eth0 経由で張られた
 # セッションの継承 fd を通信経路に使えないようにする。
+PROXY_RULE=""
+if [ -s /etc/quampscale/vsock-port ]; then
+    # guest loopback の bearer プロキシ入口 (TCP) だけを許可する。
+    PROXY_RULE="    meta skuid $agent_uid ip daddr 127.0.0.1 tcp dport 18080 accept"
+fi
 cat > /etc/quampscale/nftables.nft <<EOF
 table inet quampscale {
   chain output {
     type filter hook output priority filter; policy accept;
-    meta skuid $agent_uid oifname "tailscale0" ip daddr 100.64.0.0/10 accept
-    meta skuid $agent_uid oifname "tailscale0" ip6 daddr fd7a:115c:a1e0::/48 accept
+$PROXY_RULE
     meta skuid $agent_uid counter drop
   }
   chain input {
@@ -238,10 +243,39 @@ depend() {
 EOF
 chmod 0755 /etc/init.d/quampscale-tailscale-up
 
+# bearer プロキシ用: guest loopback の HTTP 入口を vsock でホスト側プロキシへ中継する。
+cat > /usr/local/bin/quampscale-vsock-bridge <<'EOF'
+#!/bin/sh
+set -eu
+PORT_FILE=/etc/quampscale/vsock-port
+[ -s "$PORT_FILE" ] || exit 0
+PORT=$(tr -d '\r\n' < "$PORT_FILE")
+modprobe vmw_vsock_virtio_transport >/dev/null 2>&1 || true
+exec socat TCP4-LISTEN:18080,bind=127.0.0.1,reuseaddr,fork "VSOCK-CONNECT:2:$PORT"
+EOF
+chmod 0755 /usr/local/bin/quampscale-vsock-bridge
+
+cat > /etc/init.d/quampscale-vsock-bridge <<'EOF'
+#!/sbin/openrc-run
+description="quampscale bearer proxy vsock bridge"
+
+command="/usr/local/bin/quampscale-vsock-bridge"
+command_background="yes"
+pidfile="/run/quampscale-vsock-bridge.pid"
+
+depend() {
+    after net
+}
+EOF
+chmod 0755 /etc/init.d/quampscale-vsock-bridge
+
 rc-update add tailscale default >> "$LOG" 2>&1 || true
 rc-update add quampscale-firewall default >> "$LOG" 2>&1 || true
 rc-update add quampscale-logs default >> "$LOG" 2>&1 || true
 rc-update add quampscale-tailscale-up default >> "$LOG" 2>&1 || true
+if [ -s /etc/quampscale/vsock-port ]; then
+    rc-update add quampscale-vsock-bridge default >> "$LOG" 2>&1 || true
+fi
 
 # 9p マウントは tailscaled より先に設定する。/var/lib/tailscale をマウントして
 # tailscale の state をホストに永続化する構成では、tailscaled 起動時に state が
@@ -252,8 +286,21 @@ fi
 
 log "tailscaled を起動する"
 run "tailscaled を起動" rc-service tailscale restart
+# agent には tailscale CLI / LocalAPI を使わせない。root 専用にする。
+# localapi の dial / ping は非 root でも呼べ、tailscaled 経由で tailnet へ出られる。
+i=0
+while [ ! -S /run/tailscale/tailscaled.sock ] && [ "$i" -lt 30 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+chmod 0700 /run/tailscale 2>/dev/null || true
+chmod 0600 /run/tailscale/tailscaled.sock 2>/dev/null || true
 # tailscale0 ができてから firewall を読む
 run "firewall を読み込む" rc-service quampscale-firewall restart
+
+if [ -s /etc/quampscale/vsock-port ]; then
+    run "vsock ブリッジを起動" rc-service quampscale-vsock-bridge restart
+fi
 
 # agent の初期化スクリプト (conf.yml から生成されたもの)。
 if [ -x /etc/quampscale/init-agent.sh ]; then

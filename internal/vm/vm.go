@@ -74,6 +74,8 @@ type QemuOpts struct {
 	CPUs   int
 	MemMiB int
 	Mounts []Mount
+	// VsockGuestCID が 0 でなければ virtio-vsock デバイスを追加する。
+	VsockGuestCID uint32
 }
 
 // QemuArgv は quampscale の QEMU 引数を返す。
@@ -100,6 +102,9 @@ func QemuArgv(o QemuOpts) ([]string, error) {
 		"-netdev", "user,id=n0",
 		"-device", "virtio-net-pci,netdev=n0",
 		"-device", "virtio-rng-pci",
+	}
+	if o.VsockGuestCID != 0 {
+		argv = append(argv, "-device", fmt.Sprintf("vhost-vsock-pci,guest-cid=%d", o.VsockGuestCID))
 	}
 	for _, m := range o.Mounts {
 		path := strings.ReplaceAll(m.Path, ",", ",,")

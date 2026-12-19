@@ -10,20 +10,23 @@ host
     ├─ ベースイメージ: Alpine 3.25.1 cloudinit qcow2 (SHA-512 検証、キャッシュ)
     ├─ overlay.qcow2: ベースイメージを backing にした差分ディスク (disk_gib に拡張)
     ├─ seed.iso: NoCloud の user-data / meta-data
+    ├─ 任意の bearer プロキシ: ホスト側 vsock リスナ (実 bearer を保持)
     └─ qemu-system-x86_64
          ├─ serial stdio <-> 端末 (kernel / OpenRC / サービスログ)
          ├─ virtio-net (QEMU user networking)
+         ├─ 任意の vhost-vsock-pci (guest CID)
          └─ 任意の virtio-9p-pci (ホストディレクトリ)
 
 guest (Alpine Linux)
   cloud-init
     ├─ bootcmd: イメージ同梱の alpine ユーザー (uid 1000) を削除
     ├─ users: agent (uid/gid 1000、/bin/bash、公開鍵ログイン)
-    ├─ write_files: quampscale-provision.sh / tailscale-authkey / mounts / init-agent
+    ├─ write_files: quampscale-provision.sh / tailscale-authkey / mounts / init-agent / vsock-port
     └─ runcmd: quampscale-provision.sh
-         ├─ パッケージ導入 (bash, git, curl, nftables, openresolv, openssh, tailscale)
+         ├─ パッケージ導入 (bash, git, curl, nftables, openresolv, openssh, socat, tailscale)
          ├─ sshd 設定 (agent のみ、公開鍵のみ、非 tailscale0 からの 22 番を nftables で拒否)
          ├─ tailscaled 起動 -> nftables 読み込み (agent uid の出力制限)
+         ├─ 任意の vsock ブリッジ: 127.0.0.1:18080 -> ホスト vsock プロキシ
          ├─ 9p マウント -> init_scripts (agent として実行)
          ├─ quampscale-logs 起動 -> tailscale up (認証 URL をコンソールへ)
          └─ tailscaled の常駐と OpenRC サービス有効化
@@ -39,8 +42,8 @@ guest (Alpine Linux)
 table inet quampscale {
   chain output {
     type filter hook output priority filter; policy accept;
-    meta skuid 1000 oifname "tailscale0" ip daddr 100.64.0.0/10 accept
-    meta skuid 1000 oifname "tailscale0" ip6 daddr fd7a:115c:a1e0::/48 accept
+    # 任意: bearer プロキシを設定したときだけ足される
+    meta skuid 1000 ip daddr 127.0.0.1 tcp dport 18080 accept
     meta skuid 1000 counter drop
   }
   chain input {
@@ -50,13 +53,23 @@ table inet quampscale {
 }
 ```
 
-- `agent` が作ったソケットの出力は、`tailscale0` から tailnet のアドレス範囲へ向かうものだけを通す。LAN、WAN、loopback、IPv6 リンクローカルなどはすべて落とす。
-- 宛先を tailnet の範囲に絞っているので、`--accept-routes` でサブネットルートを拾っても LAN へは出られない。
-- MagicDNS (`100.100.100.100`) は `100.64.0.0/10` に含まれる。Tailscale の DNS 設定は `openresolv` 経由で行う。
+- `agent` が作ったソケットの IPv4/IPv6 出力はすべて落とす。bearer プロキシ設定時だけ、guest loopback のプロキシ入口 (`127.0.0.1:18080`) への TCP を許可する。
+- agent は tailnet の他ノードや LAN、WAN、loopback の他ポートへ直接出られない。ホスト側プロキシとの通信は vsock を使い、nftables の IP フィルタの対象外になる。ゲスト内の root プロセス (`socat` ブリッジ) が loopback TCP から vsock へ中継する。
+- Tailscale は SSH の入力経路として使う。sshd への非 `tailscale0` 入力は落とす。`--accept-routes` は使わない。
 - 入力側は `tailscale0` 以外から SSH (22) を落とす。`eth0` で張られた SSH セッションを `agent` が引き継いでも、シリアルや LAN 経由で外部へ出る経路にはならない。
-- root で動く `tailscaled` と `sshd` は制限対象外。`tailscaled` は参加と WireGuard/DERP のために `eth0` を使う。
+- root で動く `tailscaled` と `sshd` は制限対象外。`tailscaled` は参加と WireGuard/DERP のために `eth0` を使う。`/run/tailscale` と `tailscaled.sock` は root 専用 (0700/0600) にし、agent が非 root でも使える LocalAPI (`dial` / `ping` / `status` 等) を塞ぐ。
 - ベースイメージやパッケージに含まれる setuid/setgid バイナリはプロビジョニング時に権限を落とす。setuid-root で動く `traceroute` などは、作成するソケットの UID が 0 になり `meta skuid 1000` に一致しないため、そのままだと通信制限を迂回する。
 - ローカルの UNIX ドメインソケットや、root サービスがすでに持っているファイル記述子はこのルールでは扱わない。VM 内の root 権限を奪われた場合は境界が破れる前提で、ホスト側の QEMU サンドボックスと 9p の公開範囲で影響を抑える。
+
+## Bearer プロキシと vsock
+
+ホスト側に実 bearer を置き、ゲストには `Authorization: Bearer REPLACE_HERE` だけを送らせる。ホストの TCP ポートは公開せず、ゲストとの通信用に vhost-vsock-pci を追加する。ホスト側プロキシは AF_VSOCK の空きポートで待ち受け、割り当てたポート番号だけを cloud-init の `/etc/quampscale/vsock-port` に書く。リスナは QEMU に割り当てた guest CID 以外からの接続を拒否する。
+
+ゲスト内（root）では `socat` が `127.0.0.1:18080` で待ち受け、vsock (`VMADDR_CID_HOST=2`) でホストへ中継する。agent の nftables には `127.0.0.1:18080` への TCP だけを許可するルールを追加する。ゲストの loopback は外部に公開されず、ホスト側も TCP ポートを開かない。
+
+プロキシのルーティングは `http://127.0.0.1:18080/<name>/...` の `<name>` を `conf.yml` の `bearer_proxies` と完全一致で探し、そのエントリの `target` にだけ転送する。`Host` ヘッダや絶対 URL では転送先を変えられず、未知の `<name>`、`.` / `..` を含むパス、`CONNECT` は拒否する。実 bearer はホスト側プロセスのメモリにだけ置き、user-data・ゲストのファイル・ログには出さない。
+
+ホスト側プロキシが上流へ接続する経路はホストのネットワーク（Tailscale を含む）なので、上流の到達可否はホストの Tailscale ACL などの影響を受ける。そのうえで `conf.yml` に書いた `target` 以外へは転送しない許可リストとして機能する。
 
 ## ユーザーとファイルシステム
 

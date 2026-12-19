@@ -6,6 +6,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/binary"
 	"errors"
 	"flag"
 	"fmt"
@@ -17,6 +19,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/nananek/quampscale/internal/bearerproxy"
 	"github.com/nananek/quampscale/internal/config"
 	"github.com/nananek/quampscale/internal/image"
 	"github.com/nananek/quampscale/internal/provision"
@@ -60,6 +63,26 @@ func run(confPath, imageOverride string, keep bool) error {
 		return err
 	}
 
+	var proxySrv *bearerproxy.Server
+	var proxyPort, guestCID uint32
+	if len(cfg.BearerProxies) > 0 {
+		sites := make([]bearerproxy.Site, len(cfg.BearerProxies))
+		for i, p := range cfg.BearerProxies {
+			sites[i] = bearerproxy.Site{Name: p.Name, Target: p.Target, Bearer: p.Bearer}
+		}
+		guestCID, err = randomGuestCID()
+		if err != nil {
+			return err
+		}
+		proxySrv, err = bearerproxy.Start(sites, guestCID)
+		if err != nil {
+			return fmt.Errorf("Bearer プロキシを起動できない: %w", err)
+		}
+		defer proxySrv.Close()
+		proxyPort = proxySrv.Port()
+		log.Printf("Bearer プロキシを vsock で起動する (port %d)", proxyPort)
+	}
+
 	runDir, err := os.MkdirTemp("", "quampscale-*")
 	if err != nil {
 		return fmt.Errorf("実行ディレクトリを作れない: %w", err)
@@ -77,7 +100,9 @@ func run(confPath, imageOverride string, keep bool) error {
 	if err := vm.MakeOverlay(base, overlay, cfg.DiskGiB); err != nil {
 		return err
 	}
-	userData, err := provision.RenderUserData(cfg)
+	userData, err := provision.RenderUserDataWithOptions(cfg, provision.UserDataOptions{
+		BearerProxyPort: proxyPort,
+	})
 	if err != nil {
 		return err
 	}
@@ -91,11 +116,12 @@ func run(confPath, imageOverride string, keep bool) error {
 		mounts[i] = vm.Mount{Path: m.Source, Tag: vm.MountTag(i), ReadOnly: m.ReadOnly}
 	}
 	argv, err := vm.QemuArgv(vm.QemuOpts{
-		Disk:   overlay,
-		Seed:   seed,
-		CPUs:   cfg.CPUs,
-		MemMiB: cfg.MemoryMiB,
-		Mounts: mounts,
+		Disk:          overlay,
+		Seed:          seed,
+		CPUs:          cfg.CPUs,
+		MemMiB:        cfg.MemoryMiB,
+		Mounts:        mounts,
+		VsockGuestCID: guestCID,
 	})
 	if err != nil {
 		return err
@@ -121,4 +147,13 @@ func run(confPath, imageOverride string, keep bool) error {
 		return fmt.Errorf("qemu: %w", err)
 	}
 	return nil
+}
+
+func randomGuestCID() (uint32, error) {
+	var b [4]byte
+	if _, err := rand.Read(b[:]); err != nil {
+		return 0, fmt.Errorf("vsock の guest CID を作れない: %w", err)
+	}
+	const minCID, maxCID = 3, 0x3fffffff
+	return minCID + binary.LittleEndian.Uint32(b[:])%(maxCID-minCID+1), nil
 }

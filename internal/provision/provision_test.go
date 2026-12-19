@@ -177,6 +177,122 @@ func TestRenderUserDataMountsAndInitScripts(t *testing.T) {
 	}
 }
 
+func TestRenderUserDataBearerProxy(t *testing.T) {
+	cfg := &config.Config{
+		Hostname:            "camp",
+		AgentAuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample agent@example"},
+		BearerProxies: []config.BearerProxy{
+			{Name: "example", Target: "https://api.example.com", Bearer: "host-only-secret"},
+		},
+	}
+	got, err := RenderUserDataWithOptions(cfg, UserDataOptions{BearerProxyPort: 34567})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(got, "host-only-secret") {
+		t.Fatal("bearer の実値が user-data に含まれている")
+	}
+	var cc cloudConfig
+	if err := yaml.Unmarshal([]byte(got), &cc); err != nil {
+		t.Fatalf("YAML として読めない: %v\n%s", err, got)
+	}
+	foundPort := false
+	for _, f := range cc.WriteFiles {
+		if f.Path == "/etc/quampscale/vsock-port" {
+			foundPort = true
+			if f.Content != "34567" {
+				t.Fatalf("vsock-port = %q", f.Content)
+			}
+		}
+		if f.Path == "/usr/local/sbin/quampscale-provision.sh" {
+			for _, want := range []string{
+				"socat TCP4-LISTEN:18080,bind=127.0.0.1,reuseaddr,fork",
+				"quampscale-vsock-bridge",
+				"meta skuid $agent_uid ip daddr 127.0.0.1 tcp dport 18080 accept",
+			} {
+				if !strings.Contains(f.Content, want) {
+					t.Errorf("provision script に無い: %q", want)
+				}
+			}
+		}
+	}
+	if !foundPort {
+		t.Fatal("vsock-port の write_files が無い")
+	}
+
+	plain, err := RenderUserData(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal([]byte(plain), &cc); err != nil {
+		t.Fatalf("YAML として読めない: %v", err)
+	}
+	for _, f := range cc.WriteFiles {
+		if f.Path == "/etc/quampscale/vsock-port" {
+			t.Fatal("プロキシ未設定なのに vsock-port が書かれる")
+		}
+	}
+}
+
+func TestProvisionLocksTailscaleSocket(t *testing.T) {
+	cfg := &config.Config{
+		Hostname:            "camp",
+		AgentAuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample agent@example"},
+	}
+	got, err := RenderUserData(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cc cloudConfig
+	if err := yaml.Unmarshal([]byte(got), &cc); err != nil {
+		t.Fatalf("YAML として読めない: %v", err)
+	}
+	var prov string
+	for _, f := range cc.WriteFiles {
+		if f.Path == "/usr/local/sbin/quampscale-provision.sh" {
+			prov = f.Content
+		}
+	}
+	for _, want := range []string{
+		"chmod 0700 /run/tailscale",
+		"chmod 0600 /run/tailscale/tailscaled.sock",
+	} {
+		if !strings.Contains(prov, want) {
+			t.Errorf("provision script に無い: %q", want)
+		}
+	}
+}
+
+func TestProvisionScriptLocksDownAgentEgress(t *testing.T) {
+	cfg := &config.Config{
+		Hostname:            "camp",
+		AgentAuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample agent@example"},
+	}
+	got, err := RenderUserData(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cc cloudConfig
+	if err := yaml.Unmarshal([]byte(got), &cc); err != nil {
+		t.Fatalf("YAML として読めない: %v", err)
+	}
+	var prov string
+	for _, f := range cc.WriteFiles {
+		if f.Path == "/usr/local/sbin/quampscale-provision.sh" {
+			prov = f.Content
+		}
+	}
+	if prov == "" {
+		t.Fatal("provision script が無い")
+	}
+	if !strings.Contains(prov, "meta skuid $agent_uid counter drop") {
+		t.Fatal("agent 出力の drop ルールが無い")
+	}
+	if strings.Contains(prov, `oifname "tailscale0" ip daddr`) || strings.Contains(prov, `oifname "tailscale0" ip6 daddr`) {
+		t.Fatal("agent の tailnet 出力許可が残っている")
+	}
+}
+
 func TestRenderMetaData(t *testing.T) {
 	got := RenderMetaData("camp", "quampscale-abc")
 	if got != "instance-id: quampscale-abc\nlocal-hostname: camp\n" {
