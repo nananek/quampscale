@@ -82,6 +82,8 @@ table inet quampscale {
 
 ## 認証とログ
 
+- プロビジョニングで `/etc/motd` を生成し、`sshd` に `PrintMotd yes` を設定する。内容はビルドした quampscale のリビジョンとリポジトリの URL だけにする。
+
 - ベースイメージは `https://cdn.alpinelinux.org/v3.25/releases/cloud/alpine-3.25.1-x86_64-cloudinit-r0.qcow2` を取得し、SHA-512 をコード内の固定値と照合する。取得物は `~/.cache/quampscale/` に置く。
 - `ts_authkey` は cloud-init の `write_files` で `/etc/quampscale/tailscale-authkey` (0600, root) に置き、`tailscale up --auth-key=file:...` で使う。成功後に削除する。指定しない場合は `tailscale up` が標準出力に認証 URL を出すので、`quampscale-logs` 経由でコンソールに表示される。
 - Tailscale ノードには `ts_tags` を `--advertise-tags` として渡し、`--accept-dns=true` で MagicDNS を使う。tailnet の ACL 側でそのタグを付けられること、およびタグ付きノードから目的のノードへ許可されていることが前提。
@@ -97,4 +99,5 @@ table inet quampscale {
 - 起動ごとに使い捨てで、状態は永続化しない。永続化が必要ならホスト側の 9p マウントを使う。
 - ベースイメージの更新は手動。Alpine のリリースや cloud image のリビジョンを上げるときは、`internal/image/image.go` の URL・ファイル名・SHA-512 を更新して作り直す。更新の検知には `nvchecker.toml` を使う。
 - シリアルコンソールにログインプロンプトは出さない。ログインは tailnet 経由の SSH のみで、トラブル時はコンソールログを読む。
+- SSH ログイン時の `/etc/motd` に、ビルドした quampscale のリビジョンとリポジトリの URL を表示する。
 - ホスト側ユーザーが uid 1000 でない場合、9p 上の所有者とゲストの `agent` (1000) がずれる。その場合はホスト側の所有権・権限で調整する。
