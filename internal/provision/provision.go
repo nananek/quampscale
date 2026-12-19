@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/hex"
 	"fmt"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"text/template"
@@ -52,6 +53,10 @@ func RenderUserDataWithOptions(cfg *config.Config, opts UserDataOptions) (string
 		return "", fmt.Errorf("provision スクリプトに seccomp フィルタの埋め込み位置が無い")
 	}
 	prov = strings.Replace(prov, "@AGENT_SECCOMP_BPF_B64@", base64.StdEncoding.EncodeToString(agentSeccompFilter()), 1)
+	if !strings.Contains(prov, "@AGENT_MOTD@") {
+		return "", fmt.Errorf("provision スクリプトに motd の埋め込み位置が無い")
+	}
+	prov = strings.Replace(prov, "@AGENT_MOTD@", renderMotd(), 1)
 	tmplSrc, err := assets.ReadFile("assets/user-data.yaml.tmpl")
 	if err != nil {
 		return "", err
@@ -78,6 +83,48 @@ func RenderUserDataWithOptions(cfg *config.Config, opts UserDataOptions) (string
 		return "", fmt.Errorf("user-data を描画できない: %w", err)
 	}
 	return buf.String(), nil
+}
+
+const repoURL = "https://github.com/nananek/quampscale"
+
+// renderMotd は agent が SSH でログインしたときに表示する案内を返す。
+func renderMotd() string {
+	return formatMotd(buildRevision())
+}
+
+func formatMotd(rev string) string {
+	return fmt.Sprintf("quampscale %s\n%s", rev, repoURL)
+}
+
+// buildRevision はビルド時の VCS リビジョンを返す。
+func buildRevision() string {
+	info, ok := debug.ReadBuildInfo()
+	if !ok {
+		return "unknown"
+	}
+	var rev string
+	var modified bool
+	for _, s := range info.Settings {
+		switch s.Key {
+		case "vcs.revision":
+			rev = s.Value
+		case "vcs.modified":
+			modified = s.Value == "true"
+		}
+	}
+	if rev != "" {
+		if len(rev) > 12 {
+			rev = rev[:12]
+		}
+		if modified {
+			rev += "-dirty"
+		}
+		return rev
+	}
+	if info.Main.Version != "" && info.Main.Version != "(devel)" {
+		return info.Main.Version
+	}
+	return "unknown"
 }
 
 // renderMountScript はゲスト内で 9p マウントを作るスクリプトを返す。

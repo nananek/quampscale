@@ -96,6 +96,12 @@ exec /bin/setpriv --no-new-privs --seccomp-filter /etc/quampscale/agent-seccomp.
 EOF
 chmod 0755 /usr/local/bin/quampscale-agent-shell
 
+cat > /etc/motd <<'QUAMPSCALE_MOTD_EOF'
+@AGENT_MOTD@
+QUAMPSCALE_MOTD_EOF
+chown root:root /etc/motd
+chmod 0644 /etc/motd
+
 # sshd: agent のみ公開鍵で受け付ける
 install -d -m 0755 /etc/ssh/sshd_config.d
 cat > /etc/ssh/sshd_config.d/00-quampscale.conf <<'EOF'
@@ -105,6 +111,7 @@ PermitRootLogin no
 AllowUsers agent
 PubkeyAuthentication yes
 PermitEmptyPasswords no
+PrintMotd yes
 AllowTcpForwarding no
 AllowAgentForwarding no
 AllowStreamLocalForwarding no

@@ -120,6 +120,7 @@ tailscale up --hostname=<hostname> --accept-dns=true [--advertise-tags=<ts_tags>
 ## 起動後
 
 - コンソールは QEMU のシリアル (`ttyS0`) に接続されます。Alpine には `journald` がないため、`quampscale-logs` が `/var/log/messages`、`/var/log/cloud-init-output.log`、`/var/log/tailscaled.log`、`/var/log/tailscale-up.log`、`/var/log/quampscale-provision.log` を `ttyS0` に流します。
+- SSH ログイン時の `/etc/motd` に、ビルドした quampscale のリビジョンとリポジトリの URL を表示します。
 - cloud-getty と `/etc/inittab` の `ttyS0` / `tty1` getty を無効にするので、シリアルにログインプロンプトは出ません。
 - SSH は `agent` のみ、公開鍵のみ、`tailscale0` 経由のみです。tailnet 内から `ssh agent@<hostname>` で入れます。
 - VM は起動ごとに新しい overlay で、終了時に破棄されます。ベースイメージだけが `~/.cache/quampscale/` に残ります。
@@ -173,3 +174,4 @@ Authorization: Bearer REPLACE_HERE
 - ゲスト内では root の `socat` が `127.0.0.1:18080` で待ち受け、vsock でホストへ中継します。agent は nftables でこの loopback ポートだけ許可されます。
 - 実 bearer は cloud-init の user-data やゲストのファイルには含まれません。ホスト側プロキシのログにも出力しません。
 - 応答はストリーミングされ、`text/event-stream` の Server-Sent Events (SSE) も上流のイベントごとに即時転送されます。
+- プロキシは上流の応答本文を書き換えません。MCP の SSE endpoint が `/messages/?session_id=...` のような絶対パスを返す場合は、クライアント側で `/<name>` を付けて `http://127.0.0.1:18080/<name>/messages/?session_id=...` にしてください。

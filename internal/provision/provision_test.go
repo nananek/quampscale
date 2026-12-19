@@ -336,6 +336,52 @@ func TestProvisionAppliesAgentSeccomp(t *testing.T) {
 	}
 }
 
+func TestRenderUserDataMotd(t *testing.T) {
+	if got, want := formatMotd("abc123def456"), "quampscale abc123def456\nhttps://github.com/nananek/quampscale"; got != want {
+		t.Fatalf("formatMotd = %q (want %q)", got, want)
+	}
+	cfg := &config.Config{
+		Hostname:            "camp",
+		AgentAuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample agent@example"},
+		BearerProxies: []config.BearerProxy{
+			{Name: "example", Target: "https://api.example.com", Bearer: "secret"},
+		},
+	}
+	got, err := RenderUserData(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cc cloudConfig
+	if err := yaml.Unmarshal([]byte(got), &cc); err != nil {
+		t.Fatalf("YAML として読めない: %v", err)
+	}
+	var prov string
+	for _, f := range cc.WriteFiles {
+		if f.Path == "/usr/local/sbin/quampscale-provision.sh" {
+			prov = f.Content
+		}
+	}
+	if prov == "" {
+		t.Fatal("provision script が無い")
+	}
+	if strings.Contains(prov, "@AGENT_MOTD@") {
+		t.Fatal("motd のプレースホルダが残っている")
+	}
+	for _, want := range []string{
+		"cat > /etc/motd <<'QUAMPSCALE_MOTD_EOF'",
+		"quampscale ",
+		"https://github.com/nananek/quampscale",
+		"PrintMotd yes",
+	} {
+		if !strings.Contains(prov, want) {
+			t.Errorf("provision script に無い: %q", want)
+		}
+	}
+	if strings.Contains(prov, "secret") {
+		t.Fatal("motd に bearer の実値が含まれている")
+	}
+}
+
 func TestRenderMetaData(t *testing.T) {
 	got := RenderMetaData("camp", "quampscale-abc")
 	if got != "instance-id: quampscale-abc\nlocal-hostname: camp\n" {
