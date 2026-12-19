@@ -132,3 +132,13 @@ make vet
 ```
 
 QEMU や xorriso がない環境では、それらを使うテストはスキップされます。設計と脅威モデルは [docs/design.md](docs/design.md)、技術選定の記録は [docs/decisions.md](docs/decisions.md) を参照してください。
+
+## ベースイメージの更新検知
+
+Alpine cloud image の更新は `nvchecker.toml` で追跡できます。
+
+```sh
+nvchecker -c nvchecker.toml
+```
+
+新しいバージョンやリビジョンを検知したら、`internal/image/image.go` の `Version` / `Filename` / `URL` / `SHA512` を更新してイメージを作り直します。

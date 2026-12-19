@@ -24,6 +24,7 @@
 - **却下: tiny cloud 版**。101 MiB と小さいが、bootstrap が tiny-cloud で、今回使う `bootcmd` / `users` / `write_files` / `runcmd` の互換確認が追加で必要になる。
 - **却下: Debian 13 / Arch**。systemd と journalctl は便利だが、イメージが 2〜3 倍以上大きい。journald がなくてもログはシリアルへ流せるので、サイズを優先した。
 - 更新は unattended-upgrades を入れず、ベースイメージの URL・ファイル名・SHA-512 のピン留めを上げて作り直す。固定 SHA-512 は `internal/image/image.go` に置く。
+- **採用: ベースイメージの更新検知に nvchecker (`nvchecker.toml`) を使う**。`latest-stable/releases/cloud/` の一覧を regex source で読み、x86_64 cloudinit 版の `MAJOR.MINOR.PATCH` と `rN` を `MAJOR.MINOR.PATCH.postN` に変換して比較する。Alpine のマイナー系列が上がっても URL を書き換えずに追跡できる。
 
 ## ネットワーク制限
 
@@ -32,6 +33,7 @@
 - **却下: seccomp だけでインターフェース制限**。syscall 番号と引数の値しか見られず、`sockaddr` の中身や出力インターフェースを判定できない。
 - **却下: ネットワーク名前空間 + veth + tailscale の再配置**。この用途では veth と DNS の受け渡しが複雑になり、nftables の uid マッチで十分な水準の制限が得られる。
 - root の `tailscaled` と `sshd` は制限しない。`agent` は root 権限を持たない前提で、root 権限を奪われた場合は制限を回避される脅威モデルとする。
+- **採用: ベースイメージと追加パッケージの setuid/setgid ビットをプロビジョニング時に全て落とす**。Alpine cloud image には `doas` / `mount` / `su` / `traceroute`（`bbsuid` 経由）などの setuid-root バイナリが含まれ、setuid プロセスが作るソケットは `meta skuid 1000` に一致しないため nftables の通信制限を迂回できる。root は setuid なしで操作でき、agent には不要なので一括で無効化する。
 
 ## Landlock / seccomp
 
@@ -52,6 +54,7 @@
 - Alpine は systemd/journald を持たないため、**cloud-getty を止めて `/etc/inittab` の `ttyS0`/`tty1` getty を無効化し、`quampscale-logs` がログファイルを `ttyS0` に `tail -F` する**。コンソールには kernel / OpenRC の起動ログ、cloud-init 出力、tailscaled、tailscale up の認証 URL、プロビジョニングログが流れる。
 - **却下: Debian systemd の journalctl をそのまま使う**。イメージサイズが倍以上になり、Tailscale も別リポジトリから入れる必要がある。
 - **採用: quampscale の標準出力を QEMU のシリアル (`-serial stdio`) に直結**。ホスト側にログファイルを残さず、端末でそのまま読める。残したい場合はシェルのリダイレクトで保存する。
+- **採用: シリアルへ流すログから C0 制御文字 (ESC/CR/BEL など) を除去**。guest の `agent` は syslog へ任意の文字列を書けるため、端末制御シーケンスをそのままホストの端末へ流すとログ偽装やクリップボード操作に悪用される。タブと改行以外の制御文字を `tr` で落としてから `ttyS0` へ出力する。
 
 ## 初期化スクリプトと tailscale
 
