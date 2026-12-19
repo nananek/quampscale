@@ -155,12 +155,14 @@ bearer_proxies:
   - name: local
     target: http://127.0.0.1:8080/api
     bearer: abc_def-456
+  - name: open
+    target: https://public.example.com
 `
 	c, err := Load(writeConf(t, body))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(c.BearerProxies) != 2 {
+	if len(c.BearerProxies) != 3 {
 		t.Fatalf("bearer_proxies = %+v", c.BearerProxies)
 	}
 	if c.BearerProxies[0].Name != "example" || c.BearerProxies[0].Target != "https://api.example.com" || c.BearerProxies[0].Bearer != "token-123" {
@@ -168,6 +170,9 @@ bearer_proxies:
 	}
 	if c.BearerProxies[1].Name != "local" || c.BearerProxies[1].Target != "http://127.0.0.1:8080/api" || c.BearerProxies[1].Bearer != "abc_def-456" {
 		t.Fatalf("bearer_proxies[1] = %+v", c.BearerProxies[1])
+	}
+	if c.BearerProxies[2].Name != "open" || c.BearerProxies[2].Target != "https://public.example.com" || c.BearerProxies[2].Bearer != "" {
+		t.Fatalf("bearer_proxies[2] = %+v", c.BearerProxies[2])
 	}
 }
 
@@ -181,7 +186,6 @@ func TestLoadBearerProxyErrors(t *testing.T) {
 		"query 付き":    "bearer_proxies:\n  - name: a\n    target: https://api.example.com/?x=1\n    bearer: token\n",
 		"fragment 付き": "bearer_proxies:\n  - name: a\n    target: https://api.example.com/#frag\n    bearer: token\n",
 		"path に ..":   "bearer_proxies:\n  - name: a\n    target: https://api.example.com/a/../b\n    bearer: token\n",
-		"bearer 空":    "bearer_proxies:\n  - name: a\n    target: https://api.example.com\n    bearer: \"\"\n",
 		"bearer 空白":   "bearer_proxies:\n  - name: a\n    target: https://api.example.com\n    bearer: \"has space\"\n",
 		"bearer 改行":   "bearer_proxies:\n  - name: a\n    target: https://api.example.com\n    bearer: \"secret-bearer-value\\n\"\n",
 		"未知のフィールド":    "bearer_proxies:\n  - name: a\n    target: https://api.example.com\n    bearer: token\n    extra: 1\n",

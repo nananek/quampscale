@@ -54,7 +54,7 @@ fi
 run "パッケージ一覧を更新" apk update
 run "必要パッケージを導入" apk add --no-cache \
     bash ca-certificates curl git nftables nftables-openrc openresolv \
-    openssh socat tailscale tailscale-openrc
+    openssh setpriv socat tailscale tailscale-openrc
 
 # ベースイメージやパッケージに含まれる setuid/setgid バイナリ (doas, mount, su,
 # traceroute 等) は euid 0 / egid 0 で動き、agent の skuid 制限を迂回したり
@@ -80,6 +80,21 @@ fi
 log "agent ユーザー: uid=$agent_uid group=$agent_group"
 
 install -d -m 0755 /etc/quampscale
+
+# agent 用 seccomp フィルタ。起動時のログインシェルと init_scripts は
+# quampscale-agent-shell 経由で bash に入り、no_new_privs とこのフィルタを
+# 継承する。AF_VSOCK は nftables で止められないため socket(2) で拒否する。
+log "agent 用 seccomp フィルタを設置する"
+printf '%s' '@AGENT_SECCOMP_BPF_B64@' | base64 -d > /etc/quampscale/agent-seccomp.bpf
+chown root:root /etc/quampscale/agent-seccomp.bpf
+chmod 0644 /etc/quampscale/agent-seccomp.bpf
+
+cat > /usr/local/bin/quampscale-agent-shell <<'EOF'
+#!/bin/sh
+set -eu
+exec /bin/setpriv --no-new-privs --seccomp-filter /etc/quampscale/agent-seccomp.bpf -- /bin/bash "$@"
+EOF
+chmod 0755 /usr/local/bin/quampscale-agent-shell
 
 # sshd: agent のみ公開鍵で受け付ける
 install -d -m 0755 /etc/ssh/sshd_config.d
@@ -305,7 +320,7 @@ fi
 # agent の初期化スクリプト (conf.yml から生成されたもの)。
 if [ -x /etc/quampscale/init-agent.sh ]; then
     log "初期化スクリプトを agent として実行する"
-    if su -s /bin/bash -c 'export HOME=/home/agent; cd /home/agent; exec /etc/quampscale/init-agent.sh' agent >> "$LOG" 2>&1; then
+    if su -s /usr/local/bin/quampscale-agent-shell -c 'export HOME=/home/agent; cd /home/agent; exec /etc/quampscale/init-agent.sh' agent >> "$LOG" 2>&1; then
         log "初期化スクリプト完了"
     else
         rc=$?

@@ -20,7 +20,7 @@
 | Debian 13 genericcloud | 326 MiB | systemd + journald + cloud-init。Tailscale は Debian 標準リポジトリにないため別途導入が必要 |
 | Arch Linux cloudimg | 543 MiB | systemd + cloud-init。rolling 更新。quagent と同じだが大きい |
 
-- **採用: Alpine 3.25.1 cloudinit cloudimage (x86_64)**。最小級のサイズで、cloud-init の `#cloud-config` をそのまま使え、Tailscale と OpenRC サービスが Alpine のリポジトリから入る。Landlock/seccomp を採用しないため、musl やカーネル機能の制約も問題にならない。
+- **採用: Alpine 3.25.1 cloudinit cloudimage (x86_64)**。最小級のサイズで、cloud-init の `#cloud-config` をそのまま使え、Tailscale と OpenRC サービスが Alpine のリポジトリから入る。Landlock は採用しない。seccomp は `setpriv` で適用できる。
 - **却下: tiny cloud 版**。101 MiB と小さいが、bootstrap が tiny-cloud で、今回使う `bootcmd` / `users` / `write_files` / `runcmd` の互換確認が追加で必要になる。
 - **却下: Debian 13 / Arch**。systemd と journalctl は便利だが、イメージが 2〜3 倍以上大きい。journald がなくてもログはシリアルへ流せるので、サイズを優先した。
 - 更新は unattended-upgrades を入れず、ベースイメージの URL・ファイル名・SHA-512 のピン留めを上げて作り直す。固定 SHA-512 は `internal/image/image.go` に置く。
@@ -38,10 +38,12 @@
 
 ## Landlock / seccomp
 
-- **採用: 使わない**。隔離の主体は VM 境界、非特権ユーザー、nftables、Tailscale ACL に置く。
-- Landlock の書き込み制限は、非 root の DAC とホームディレクトリの権限でほぼ同じことが成り立つ。書き込み先を増やすたびにゲスト内の設定ファイルを増やし、ツールの互換性を下げる。
-- seccomp の危険 syscall 拒否は非 root では元から権限がないものが多く、AF_VSOCK 遮断も QEMU が vsock デバイスを付けない構成では不要。syscall 名の denylist が壊すツール (コンテナ、`io_uring` など) のほうがリスクになる。
-- 将来、VM 内の untrusted code を強く想定するなら、seccomp の危険 syscall 拒否と Landlock の書き込み先限定を追加する余地はある。
+- **採用: seccomp を agent のログインシェルと `init_scripts` に適用する**。agent のシェルを root 所有の `/usr/local/bin/quampscale-agent-shell` にし、`setpriv --no-new-privs --seccomp-filter /etc/quampscale/agent-seccomp.bpf -- /bin/bash` を exec する。SSH セッションと `init_scripts` を含む全子孫にフィルタと `no_new_privs` が継承される。フィルタは x86_64 以外の ABI を kill、`socket(AF_VSOCK)` と下記の危険 syscall を EPERM、それ以外を許可する拒否リスト。
+- vsock デバイスを付ける構成では、nftables は AF_VSOCK のソケット通信をフィルタできない。ホスト側の他の vsock サービスや vsock リスナへの直接接続を塞ぐため、agent には `socket(AF_VSOCK)` を作らせない。ゲスト内 root の `socat` ブリッジは seccomp の対象外で、引き続き vsock を使う。
+- seccomp の危険 syscall 拒否は非 root では元から権限がないものも多いが、`mount` / カーネルモジュール / `kexec` / `bpf` / `perf_event_open` / `userfaultfd` / `keyctl` / `unshare` / 新しい mount API / `io_uring` を EPERM にして、非 root でも広がるカーネルの攻撃面を減らす。syscall 名の denylist がツールを壊さないよう、対象はこの範囲にとどめる。
+- **採用: 使わない (Landlock)**。隔離の主体は VM 境界、非特権ユーザー、nftables、seccomp、Tailscale ACL に置く。Landlock の書き込み制限は、非 root の DAC とホームディレクトリの権限でほぼ同じことが成り立つ。書き込み先を増やすたびにゲスト内の設定ファイルを増やし、ツールの互換性を下げる。
+- **却下: seccomp だけでインターフェース制限**。syscall 番号と引数の値しか見られず、`sockaddr` の中身や出力インターフェースを判定できない。引き続き nftables の uid マッチを主なネットワーク制限に使う。
+- 将来、VM 内の untrusted code を強く想定するなら、Landlock の書き込み先限定も追加する余地はある。
 
 ## ユーザーと 9p
 
@@ -71,3 +73,5 @@
 - **採用: ゲストの loopback 入口 `127.0.0.1:18080` だけを nftables で許可**。HTTP クライアント（Muse）は vsock を直接扱えないため、ゲスト root の `socat` が loopback TCP を vsock に中継する。loopback はゲスト外から到達できない。agent の出力はそれ以外すべて drop される。
 - **採用: 転送先は `conf.yml` の `bearer_proxies[].target` のホワイトリストのみ**。ホスト側プロキシは `/name/...` の先頭セグメントで設定済みサイトを選び、その `target` に固定して転送する。`Host` や絶対 URL では行き先を変えられず、上流の Tailscale ACL の影響下でも意図したサイト以外への中継を許さない。
 - **却下: 透過的なフォワードプロキシや HTTPS MITM**。CA をゲストに配布する必要があり、TLS ランタイムごとの trust store 差分と実装の攻撃面が増える。リバースプロキシなら上流 HTTPS の検証をホスト側プロキシが普通に行える。
+- **採用: `bearer_proxies` の `bearer` は任意とし、省略したサイトは認証なしの固定ターゲットプロキシとして使う**。ゲストはそのサイトへ `Authorization` なしでリクエストを送れる。ゲストから届いた `Authorization` / `Proxy-Authorization` は上流へ転送せず除去し、bearer 付きサイトでは従来どおり `Bearer REPLACE_HERE` を要求する。
+- **採用: 応答は `text/event-stream` を含めてストリーミングする**。Go の `ReverseProxy` は SSE (`text/event-stream`) と content-length なしの応答を即時 flush し、ホスト側サーバにも書き込みタイムアウトを置かない。ゲストの `socat` と vsock もバイトストリームを中継する。

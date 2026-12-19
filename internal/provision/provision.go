@@ -5,6 +5,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"embed"
+	"encoding/base64"
 	"encoding/hex"
 	"fmt"
 	"strconv"
@@ -42,10 +43,15 @@ func RenderUserData(cfg *config.Config) (string, error) {
 
 // RenderUserDataWithOptions は実行時オプション付きで user-data を生成する。
 func RenderUserDataWithOptions(cfg *config.Config, opts UserDataOptions) (string, error) {
-	prov, err := assets.ReadFile("assets/provision.sh")
+	provBytes, err := assets.ReadFile("assets/provision.sh")
 	if err != nil {
 		return "", err
 	}
+	prov := string(provBytes)
+	if !strings.Contains(prov, "@AGENT_SECCOMP_BPF_B64@") {
+		return "", fmt.Errorf("provision スクリプトに seccomp フィルタの埋め込み位置が無い")
+	}
+	prov = strings.Replace(prov, "@AGENT_SECCOMP_BPF_B64@", base64.StdEncoding.EncodeToString(agentSeccompFilter()), 1)
 	tmplSrc, err := assets.ReadFile("assets/user-data.yaml.tmpl")
 	if err != nil {
 		return "", err

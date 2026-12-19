@@ -11,7 +11,7 @@ Alpine Linux の cloud image を QEMU/KVM で起動し、Tailscale に参加す�
 - `init_scripts` は初回起動時に `agent` として実行されます。`~/README.md` の作成などに使えます。
 - `ts_tags` で Tailscale のタグを指定できます。`ts_authkey` があれば自動で Tailscale に参加します。なければコンソールに認証 URL が出るので、ブラウザで承認します。
 - 書き込みは実行ごとの overlay にだけ入り、終了時に破棄されます。更新はベースイメージのピン留めを上げて作り直します（unattended-upgrades は入れません）。
-- Landlock/seccomp は使いません。理由は [docs/decisions.md](docs/decisions.md) にあります。
+- `agent` のログインシェルと `init_scripts` には seccomp フィルタを適用します。`socket(AF_VSOCK)` と不要な危険 syscall を拒否し、子プロセスにも継承されます。Landlock は使いません。理由は [docs/decisions.md](docs/decisions.md) にあります。
 
 ## 必要なもの
 
@@ -147,15 +147,18 @@ nvchecker -c nvchecker.toml
 
 実 bearer をゲストへ渡さずに、許可したサイト向けの認証をゲスト（Muse）から使えます。
 実 bearer はホスト側の `quampscale` プロセスだけが保持し、ゲストとホストの通信は vsock を使います。ホストの TCP ポートは開きません。
+`bearer` を省略すると、認証なしで使える固定ターゲットのプロキシとして動作します。
 
 ```yaml
 bearer_proxies:
   - name: example
     target: https://api.example.com
     bearer: "実際のトークン"
+  - name: public
+    target: https://public.example.com
 ```
 
-ゲストからは `http://127.0.0.1:18080/<name>/...` に、`Authorization: Bearer REPLACE_HERE` を付けて HTTP リクエストを送ります。
+bearer を設定したサイトには、ゲストから `http://127.0.0.1:18080/<name>/...` に `Authorization: Bearer REPLACE_HERE` を付けて HTTP リクエストを送ります。
 
 ```text
 GET http://127.0.0.1:18080/example/v1/items?q=1
@@ -165,6 +168,8 @@ Authorization: Bearer REPLACE_HERE
 ホスト側プロキシが `/example/v1/items?q=1` を `target` 配下（例: `https://api.example.com/v1/items?q=1`）へ転送し、`Authorization` を実 bearer に差し替えます。`target` のパスが `/base` なら `https://api.example.com/base/v1/items?q=1` になります。
 
 - 転送先は `conf.yml` の `bearer_proxies` に書いた `target` だけです。未知の `name` や、`target` 以外のホスト・絶対 URL は受け付けません。実運用では `https://` の `target` を推奨します。
-- `Authorization` が `Bearer REPLACE_HERE` でないリクエストは 401 になります。
+- bearer を設定したサイトでは、`Authorization` が `Bearer REPLACE_HERE` でないリクエストは 401 になります。
+- bearer を省略したサイトでは `Authorization` ヘッダは不要です。ゲストから送られた `Authorization` / `Proxy-Authorization` は上流へ転送せずに除去します。
 - ゲスト内では root の `socat` が `127.0.0.1:18080` で待ち受け、vsock でホストへ中継します。agent は nftables でこの loopback ポートだけ許可されます。
 - 実 bearer は cloud-init の user-data やゲストのファイルには含まれません。ホスト側プロキシのログにも出力しません。
+- 応答はストリーミングされ、`text/event-stream` の Server-Sent Events (SSE) も上流のイベントごとに即時転送されます。

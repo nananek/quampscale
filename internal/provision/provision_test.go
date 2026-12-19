@@ -1,6 +1,7 @@
 package provision
 
 import (
+	"encoding/base64"
 	"strings"
 	"testing"
 
@@ -51,7 +52,7 @@ func TestRenderUserData(t *testing.T) {
 	if len(cc.Bootcmd) != 1 || len(cc.Bootcmd[0]) != 3 || !strings.Contains(cc.Bootcmd[0][2], "alpine") {
 		t.Fatalf("alpine ユーザー削除の bootcmd が無い: %+v", cc.Bootcmd)
 	}
-	if len(cc.Users) != 1 || cc.Users[0].Name != "agent" || cc.Users[0].Shell != "/bin/bash" {
+	if len(cc.Users) != 1 || cc.Users[0].Name != "agent" || cc.Users[0].Shell != "/usr/local/bin/quampscale-agent-shell" {
 		t.Fatalf("users が期待と違う: %+v", cc.Users)
 	}
 	if len(cc.Users[0].SSHAuthorizedKeys) != 1 || cc.Users[0].SSHAuthorizedKeys[0] != cfg.AgentAuthorizedKeys[0] {
@@ -290,6 +291,48 @@ func TestProvisionScriptLocksDownAgentEgress(t *testing.T) {
 	}
 	if strings.Contains(prov, `oifname "tailscale0" ip daddr`) || strings.Contains(prov, `oifname "tailscale0" ip6 daddr`) {
 		t.Fatal("agent の tailnet 出力許可が残っている")
+	}
+}
+
+func TestProvisionAppliesAgentSeccomp(t *testing.T) {
+	cfg := &config.Config{
+		Hostname:            "camp",
+		AgentAuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample agent@example"},
+	}
+	got, err := RenderUserData(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cc cloudConfig
+	if err := yaml.Unmarshal([]byte(got), &cc); err != nil {
+		t.Fatalf("YAML として読めない: %v", err)
+	}
+	if cc.Users[0].Shell != "/usr/local/bin/quampscale-agent-shell" {
+		t.Fatalf("agent のシェル = %q", cc.Users[0].Shell)
+	}
+	var prov string
+	for _, f := range cc.WriteFiles {
+		if f.Path == "/usr/local/sbin/quampscale-provision.sh" {
+			prov = f.Content
+		}
+	}
+	if prov == "" {
+		t.Fatal("provision script が無い")
+	}
+	if strings.Contains(prov, "@AGENT_SECCOMP_BPF_B64@") {
+		t.Fatal("seccomp フィルタのプレースホルダが残っている")
+	}
+	b64 := base64.StdEncoding.EncodeToString(agentSeccompFilter())
+	for _, want := range []string{
+		"setpriv",
+		"printf '%s' '" + b64 + "' | base64 -d > /etc/quampscale/agent-seccomp.bpf",
+		"chmod 0644 /etc/quampscale/agent-seccomp.bpf",
+		"/bin/setpriv --no-new-privs --seccomp-filter /etc/quampscale/agent-seccomp.bpf -- /bin/bash \"$@\"",
+		"su -s /usr/local/bin/quampscale-agent-shell -c",
+	} {
+		if !strings.Contains(prov, want) {
+			t.Errorf("provision script に無い: %q", want)
+		}
 	}
 }
 

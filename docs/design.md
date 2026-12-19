@@ -60,6 +60,8 @@ table inet quampscale {
 - root で動く `tailscaled` と `sshd` は制限対象外。`tailscaled` は参加と WireGuard/DERP のために `eth0` を使う。`/run/tailscale` と `tailscaled.sock` は root 専用 (0700/0600) にし、agent が非 root でも使える LocalAPI (`dial` / `ping` / `status` 等) を塞ぐ。
 - ベースイメージやパッケージに含まれる setuid/setgid バイナリはプロビジョニング時に権限を落とす。setuid-root で動く `traceroute` などは、作成するソケットの UID が 0 になり `meta skuid 1000` に一致しないため、そのままだと通信制限を迂回する。
 - ローカルの UNIX ドメインソケットや、root サービスがすでに持っているファイル記述子はこのルールでは扱わない。VM 内の root 権限を奪われた場合は境界が破れる前提で、ホスト側の QEMU サンドボックスと 9p の公開範囲で影響を抑える。
+- `agent` のログインシェルは root 所有の `/usr/local/bin/quampscale-agent-shell` にし、`setpriv --no-new-privs --seccomp-filter /etc/quampscale/agent-seccomp.bpf -- /bin/bash` で bash を起動する。SSH セッションと `init_scripts` の全子孫に `no_new_privs` と seccomp フィルタが継承される。フィルタは x86_64 以外の ABI を kill し、`socket(AF_VSOCK)` と `mount` / カーネルモジュール / `bpf` / `userfaultfd` / `keyctl` / `unshare` / `io_uring` などを EPERM にする。
+- nftables は `AF_VSOCK` をフィルタできないため、vsock デバイスを付ける構成でも agent が vsock ソケットを直接作れないようにする。ゲスト内 root の `socat` ブリッジだけが vsock を使う。
 
 ## Bearer プロキシと vsock
 
@@ -67,14 +69,14 @@ table inet quampscale {
 
 ゲスト内（root）では `socat` が `127.0.0.1:18080` で待ち受け、vsock (`VMADDR_CID_HOST=2`) でホストへ中継する。agent の nftables には `127.0.0.1:18080` への TCP だけを許可するルールを追加する。ゲストの loopback は外部に公開されず、ホスト側も TCP ポートを開かない。
 
-プロキシのルーティングは `http://127.0.0.1:18080/<name>/...` の `<name>` を `conf.yml` の `bearer_proxies` と完全一致で探し、そのエントリの `target` にだけ転送する。`Host` ヘッダや絶対 URL では転送先を変えられず、未知の `<name>`、`.` / `..` を含むパス、`CONNECT` は拒否する。実 bearer はホスト側プロセスのメモリにだけ置き、user-data・ゲストのファイル・ログには出さない。
+プロキシのルーティングは `http://127.0.0.1:18080/<name>/...` の `<name>` を `conf.yml` の `bearer_proxies` と完全一致で探し、そのエントリの `target` にだけ転送する。`Host` ヘッダや絶対 URL では転送先を変えられず、未知の `<name>`、`.` / `..` を含むパス、`CONNECT` は拒否する。実 bearer はホスト側プロセスのメモリにだけ置き、user-data・ゲストのファイル・ログには出さない。`bearer` を省略したサイトは認証なしで転送し、ゲストから届いた `Authorization` / `Proxy-Authorization` は除去する。応答はバッファせずにストリーミングし、`text/event-stream` の SSE もイベントごとに転送する。
 
 ホスト側プロキシが上流へ接続する経路はホストのネットワーク（Tailscale を含む）なので、上流の到達可否はホストの Tailscale ACL などの影響を受ける。そのうえで `conf.yml` に書いた `target` 以外へは転送しない許可リストとして機能する。
 
 ## ユーザーとファイルシステム
 
 - イメージ同梱の `alpine` ユーザー (uid 1000) を cloud-init の `bootcmd` で削除し、`agent` を uid/gid 1000 で作る。ホスト側の一般的なユーザー (uid 1000) と 9p マウントの所有者を揃えるため。
-- `agent` は wheel などの管理グループに入れず、sudo/doas の権限も与えない。`sshd` は `AllowUsers agent`、`PermitRootLogin no`、`PasswordAuthentication no`、`KbdInteractiveAuthentication no` で設定する。
+- `agent` は wheel などの管理グループに入れず、sudo/doas の権限も与えない。`sshd` は `AllowUsers agent`、`PermitRootLogin no`、`PasswordAuthentication no`、`KbdInteractiveAuthentication no` で設定する。`agent` のシェルは seccomp を適用するラッパーで、`init_scripts` も同じラッパー経由で実行する。
 - 9p は `security_model=mapped-xattr` で QEMU 非特権実行のまま使う。`read_only: true` のときは QEMU の `readonly=on` とゲストの `ro` マウントを両方付ける。
 - ゲストのルートファイルシステムは overlay にだけ書かれ、終了時にディスクごと消える。ホストに残るのは明示的に `mounts` で公開したディレクトリへの書き込みだけ。
 
