@@ -234,6 +234,35 @@ func TestRenderUserDataBearerProxy(t *testing.T) {
 	}
 }
 
+func TestProvisionLocksTailscaleSocket(t *testing.T) {
+	cfg := &config.Config{
+		Hostname:            "camp",
+		AgentAuthorizedKeys: []string{"ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIexample agent@example"},
+	}
+	got, err := RenderUserData(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cc cloudConfig
+	if err := yaml.Unmarshal([]byte(got), &cc); err != nil {
+		t.Fatalf("YAML として読めない: %v", err)
+	}
+	var prov string
+	for _, f := range cc.WriteFiles {
+		if f.Path == "/usr/local/sbin/quampscale-provision.sh" {
+			prov = f.Content
+		}
+	}
+	for _, want := range []string{
+		"chmod 0700 /run/tailscale",
+		"chmod 0600 /run/tailscale/tailscaled.sock",
+	} {
+		if !strings.Contains(prov, want) {
+			t.Errorf("provision script に無い: %q", want)
+		}
+	}
+}
+
 func TestProvisionScriptLocksDownAgentEgress(t *testing.T) {
 	cfg := &config.Config{
 		Hostname:            "camp",

@@ -286,6 +286,15 @@ fi
 
 log "tailscaled を起動する"
 run "tailscaled を起動" rc-service tailscale restart
+# agent には tailscale CLI / LocalAPI を使わせない。root 専用にする。
+# localapi の dial / ping は非 root でも呼べ、tailscaled 経由で tailnet へ出られる。
+i=0
+while [ ! -S /run/tailscale/tailscaled.sock ] && [ "$i" -lt 30 ]; do
+    sleep 1
+    i=$((i + 1))
+done
+chmod 0700 /run/tailscale 2>/dev/null || true
+chmod 0600 /run/tailscale/tailscaled.sock 2>/dev/null || true
 # tailscale0 ができてから firewall を読む
 run "firewall を読み込む" rc-service quampscale-firewall restart
 

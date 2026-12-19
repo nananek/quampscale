@@ -29,6 +29,7 @@
 ## ネットワーク制限
 
 - **採用: ゲスト内 nftables の uid マッチ (`meta skuid`) で agent の IPv4/IPv6 出力を原則すべて drop**。agent は直接 tailnet / LAN / WAN へ出ず、bearer プロキシ設定時だけ guest loopback の `127.0.0.1:18080` を許可する。ホスト側プロキシとの実通信は vsock で、nftables の IP フィルタを通らない。SSH は非 `tailscale0` からの 22 番を入力側で落とす。
+- **採用: `/run/tailscale` を 0700、`tailscaled.sock` を 0600 にして root 専用にする**。Tailscale の LocalAPI は `dial` / `ping` / `status` などを非 root のローカル接続にも開放しており、`dial` は Tailscale ルート宛ての接続を root の `tailscaled` から張る。agent は tailscale CLI を使わないため、ソケットを閉じて nftables 全 drop の抜け道を無くす。
 - **却下: Landlock のネットワーク制限**。TCP の bind/connect をポート番号で絞るだけで、インターフェースや宛先 IP を指定できず、UDP/ICMP も対象外。
 - **却下: seccomp だけでインターフェース制限**。syscall 番号と引数の値しか見られず、`sockaddr` の中身や出力インターフェースを判定できない。
 - **却下: ネットワーク名前空間 + veth + tailscale の再配置**。この用途では veth と DNS の受け渡しが複雑になり、nftables の uid マッチで十分な水準の制限が得られる。

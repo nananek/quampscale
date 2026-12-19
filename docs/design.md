@@ -57,7 +57,7 @@ table inet quampscale {
 - agent は tailnet の他ノードや LAN、WAN、loopback の他ポートへ直接出られない。ホスト側プロキシとの通信は vsock を使い、nftables の IP フィルタの対象外になる。ゲスト内の root プロセス (`socat` ブリッジ) が loopback TCP から vsock へ中継する。
 - Tailscale は SSH の入力経路として使う。sshd への非 `tailscale0` 入力は落とす。`--accept-routes` は使わない。
 - 入力側は `tailscale0` 以外から SSH (22) を落とす。`eth0` で張られた SSH セッションを `agent` が引き継いでも、シリアルや LAN 経由で外部へ出る経路にはならない。
-- root で動く `tailscaled` と `sshd` は制限対象外。`tailscaled` は参加と WireGuard/DERP のために `eth0` を使う。
+- root で動く `tailscaled` と `sshd` は制限対象外。`tailscaled` は参加と WireGuard/DERP のために `eth0` を使う。`/run/tailscale` と `tailscaled.sock` は root 専用 (0700/0600) にし、agent が非 root でも使える LocalAPI (`dial` / `ping` / `status` 等) を塞ぐ。
 - ベースイメージやパッケージに含まれる setuid/setgid バイナリはプロビジョニング時に権限を落とす。setuid-root で動く `traceroute` などは、作成するソケットの UID が 0 になり `meta skuid 1000` に一致しないため、そのままだと通信制限を迂回する。
 - ローカルの UNIX ドメインソケットや、root サービスがすでに持っているファイル記述子はこのルールでは扱わない。VM 内の root 権限を奪われた場合は境界が破れる前提で、ホスト側の QEMU サンドボックスと 9p の公開範囲で影響を抑える。
 
