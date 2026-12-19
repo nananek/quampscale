@@ -243,15 +243,19 @@ rc-update add quampscale-firewall default >> "$LOG" 2>&1 || true
 rc-update add quampscale-logs default >> "$LOG" 2>&1 || true
 rc-update add quampscale-tailscale-up default >> "$LOG" 2>&1 || true
 
+# 9p マウントは tailscaled より先に設定する。/var/lib/tailscale をマウントして
+# tailscale の state をホストに永続化する構成では、tailscaled 起動時に state が
+# 見えている必要があるため。
+if [ -x /usr/local/sbin/quampscale-mounts.sh ]; then
+    run "9p マウントを設定" /usr/local/sbin/quampscale-mounts.sh
+fi
+
 log "tailscaled を起動する"
 run "tailscaled を起動" rc-service tailscale restart
 # tailscale0 ができてから firewall を読む
 run "firewall を読み込む" rc-service quampscale-firewall restart
 
-# 9p マウントと agent の初期化スクリプト (conf.yml から生成されたもの)。
-if [ -x /usr/local/sbin/quampscale-mounts.sh ]; then
-    run "9p マウントを設定" /usr/local/sbin/quampscale-mounts.sh
-fi
+# agent の初期化スクリプト (conf.yml から生成されたもの)。
 if [ -x /etc/quampscale/init-agent.sh ]; then
     log "初期化スクリプトを agent として実行する"
     if su -s /bin/bash -c 'export HOME=/home/agent; cd /home/agent; exec /etc/quampscale/init-agent.sh' agent >> "$LOG" 2>&1; then

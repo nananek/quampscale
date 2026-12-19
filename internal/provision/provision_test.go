@@ -169,6 +169,12 @@ func TestRenderUserDataMountsAndInitScripts(t *testing.T) {
 	if !strings.Contains(init.Content, "set -euo pipefail") || !strings.Contains(init.Content, "# --- init_scripts[1] ---") || !strings.Contains(init.Content, "echo second") {
 		t.Fatalf("init script の中身が違う:\n%s", init.Content)
 	}
+	provision := cc.WriteFiles[0].Content
+	mountAt := strings.Index(provision, "quampscale-mounts.sh")
+	tailscaleAt := strings.Index(provision, "rc-service tailscale restart")
+	if mountAt < 0 || tailscaleAt < 0 || mountAt > tailscaleAt {
+		t.Fatalf("9p マウントが tailscaled 起動より後に置かれている")
+	}
 }
 
 func TestRenderMetaData(t *testing.T) {
