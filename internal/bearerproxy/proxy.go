@@ -55,9 +55,6 @@ func newHandler(sites []Site, rt http.RoundTripper) (http.Handler, error) {
 		if _, ok := h.routes[s.Name]; ok {
 			return nil, fmt.Errorf("bearer proxy name が重複: %q", s.Name)
 		}
-		if s.Bearer == "" {
-			return nil, fmt.Errorf("bearer proxy %q の bearer が空", s.Name)
-		}
 		target, err := url.Parse(s.Target)
 		if err != nil || (target.Scheme != "http" && target.Scheme != "https") || target.Host == "" || target.User != nil || target.RawQuery != "" || target.Fragment != "" {
 			return nil, fmt.Errorf("bearer proxy %q の target が不正", s.Name)
@@ -70,7 +67,9 @@ func newHandler(sites []Site, rt http.RoundTripper) (http.Handler, error) {
 				pr.SetURL(&base)
 				pr.Out.Host = base.Host
 				pr.Out.Header.Del("Authorization")
-				pr.Out.Header.Set("Authorization", "Bearer "+site.Bearer)
+				if site.Bearer != "" {
+					pr.Out.Header.Set("Authorization", "Bearer "+site.Bearer)
+				}
 				pr.Out.Header.Del("Proxy-Authorization")
 			},
 			ErrorHandler: func(w http.ResponseWriter, r *http.Request, err error) {
@@ -93,11 +92,6 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad request", http.StatusBadRequest)
 		return
 	}
-	auth := r.Header.Values("Authorization")
-	if len(auth) != 1 || auth[0] != Placeholder {
-		http.Error(w, "Authorization must be Bearer REPLACE_HERE", http.StatusUnauthorized)
-		return
-	}
 	name, rest, ok := splitRoute(r.URL.Path)
 	if !ok || !validRestPath(rest) {
 		http.Error(w, "not found", http.StatusNotFound)
@@ -107,6 +101,13 @@ func (h *handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
+	}
+	if rt.site.Bearer != "" {
+		auth := r.Header.Values("Authorization")
+		if len(auth) != 1 || auth[0] != Placeholder {
+			http.Error(w, "Authorization must be Bearer REPLACE_HERE", http.StatusUnauthorized)
+			return
+		}
 	}
 	req := r.Clone(r.Context())
 	req.URL.Path = rest

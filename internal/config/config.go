@@ -255,9 +255,7 @@ func (c *Config) Validate() error {
 		if err := validateBearerProxyTarget(p.Target); err != nil {
 			return fmt.Errorf("bearer_proxies[%d].target: %w", i, err)
 		}
-		if p.Bearer == "" {
-			return fmt.Errorf("bearer_proxies[%d].bearer が空", i)
-		}
+		// bearer は任意。空なら Authorization ヘッダを付けずに転送する。
 		for _, r := range p.Bearer {
 			if r < 0x21 || r > 0x7e {
 				return fmt.Errorf("bearer_proxies[%d].bearer に使える文字は表示可能な ASCII (空白なし) だけ", i)

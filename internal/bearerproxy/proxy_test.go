@@ -1,11 +1,14 @@
 package bearerproxy
 
 import (
+	"bufio"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
 )
 
 type seenRequest struct {
@@ -74,6 +77,117 @@ func TestProxyRewritesAuthorizationAndForwards(t *testing.T) {
 	}
 	if got.host != strings.TrimPrefix(up.URL, "http://") {
 		t.Fatalf("Host = %q (want %s)", got.host, up.URL)
+	}
+}
+
+func TestProxyWithoutBearer(t *testing.T) {
+	up, seen, stop := newUpstream(t)
+	defer stop()
+	h, err := NewHandler([]Site{{Name: "open", Target: up.URL + "/base"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/open/items", nil)
+	req.Header.Set("Authorization", "Bearer guest-supplied-secret")
+	req.Header.Set("Proxy-Authorization", "Basic eA==")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated || rec.Body.String() != "ok" {
+		t.Fatalf("response = %d %q", rec.Code, rec.Body.String())
+	}
+	got := <-seen
+	if got.path != "/base/items" {
+		t.Fatalf("path = %q", got.path)
+	}
+	if got.header.Get("Authorization") != "" {
+		t.Fatalf("Authorization が転送された: %q", got.header.Get("Authorization"))
+	}
+	if got.header.Get("Proxy-Authorization") != "" {
+		t.Fatalf("Proxy-Authorization が転送された: %q", got.header.Get("Proxy-Authorization"))
+	}
+
+	req = httptest.NewRequest(http.MethodGet, "/open/items", nil)
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusCreated {
+		t.Fatalf("Authorization なしの response = %d %q", rec.Code, rec.Body.String())
+	}
+	<-seen
+}
+
+func TestProxyStreamsSSE(t *testing.T) {
+	release := make(chan struct{})
+	var released bool
+	releaseUpstream := func() {
+		if !released {
+			close(release)
+			released = true
+		}
+	}
+	defer releaseUpstream()
+	up := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/event-stream")
+		w.WriteHeader(http.StatusOK)
+		fl, _ := w.(http.Flusher)
+		_, _ = fmt.Fprint(w, "data: first\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+		<-release
+		_, _ = fmt.Fprint(w, "data: second\n\n")
+		if fl != nil {
+			fl.Flush()
+		}
+	}))
+	defer up.Close()
+	h, err := NewHandler([]Site{{Name: "open", Target: up.URL}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	proxy := httptest.NewServer(h)
+	defer proxy.Close()
+
+	resp, err := http.Get(proxy.URL + "/open/events")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || !strings.HasPrefix(resp.Header.Get("Content-Type"), "text/event-stream") {
+		t.Fatalf("status=%d content-type=%q", resp.StatusCode, resp.Header.Get("Content-Type"))
+	}
+	rd := bufio.NewReader(resp.Body)
+	nextData := func() string {
+		ch := make(chan string, 1)
+		errc := make(chan error, 1)
+		go func() {
+			for {
+				line, err := rd.ReadString('\n')
+				if err != nil {
+					errc <- err
+					return
+				}
+				if strings.HasPrefix(line, "data: ") {
+					ch <- strings.TrimSpace(line)
+					return
+				}
+			}
+		}()
+		select {
+		case line := <-ch:
+			return line
+		case err := <-errc:
+			t.Fatalf("SSE 読み取り失敗: %v", err)
+		case <-time.After(2 * time.Second):
+			t.Fatal("SSE イベントが途中でバッファされた")
+		}
+		return ""
+	}
+	if got := nextData(); got != "data: first" {
+		t.Fatalf("first = %q", got)
+	}
+	releaseUpstream()
+	if got := nextData(); got != "data: second" {
+		t.Fatalf("second = %q", got)
 	}
 }
 
@@ -205,7 +319,6 @@ func TestProxyUpstreamErrorDoesNotLeakBearer(t *testing.T) {
 func TestNewHandlerValidation(t *testing.T) {
 	bad := [][]Site{
 		{{Name: "a/b", Target: "https://api.example.com", Bearer: "x"}},
-		{{Name: "a", Target: "https://api.example.com", Bearer: ""}},
 		{{Name: "a", Target: "ftp://api.example.com", Bearer: "x"}},
 		{{Name: "a", Target: "https://u:p@api.example.com", Bearer: "x"}},
 		{{Name: "a", Target: "https://api.example.com/?x=1", Bearer: "x"}},
