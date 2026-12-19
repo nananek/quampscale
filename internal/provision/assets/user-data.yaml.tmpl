@@ -42,6 +42,12 @@ write_files:
     owner: root:root
     content: "{{ .TSTags }}"
 {{- end }}
+{{- if .ProxyPort }}
+  - path: /etc/quampscale/vsock-port
+    permissions: '0644'
+    owner: root:root
+    content: "{{ .ProxyPort }}"
+{{- end }}
 {{- if .MountScript }}
   - path: /usr/local/sbin/quampscale-mounts.sh
     permissions: '0755'

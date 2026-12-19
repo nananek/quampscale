@@ -26,10 +26,22 @@ type templateData struct {
 	ProvisionScript string
 	MountScript     string
 	InitScript      string
+	ProxyPort       uint32
+}
+
+// UserDataOptions は conf.yml 以外の実行時に決まる値を渡す。
+type UserDataOptions struct {
+	// BearerProxyPort が 0 でなければ、ゲストの vsock ブリッジに接続先ポートを設定する。
+	BearerProxyPort uint32
 }
 
 // RenderUserData は conf.yml から cloud-init の user-data を生成する。
 func RenderUserData(cfg *config.Config) (string, error) {
+	return RenderUserDataWithOptions(cfg, UserDataOptions{})
+}
+
+// RenderUserDataWithOptions は実行時オプション付きで user-data を生成する。
+func RenderUserDataWithOptions(cfg *config.Config, opts UserDataOptions) (string, error) {
 	prov, err := assets.ReadFile("assets/provision.sh")
 	if err != nil {
 		return "", err
@@ -54,6 +66,7 @@ func RenderUserData(cfg *config.Config) (string, error) {
 		ProvisionScript: strings.TrimRight(string(prov), "\n"),
 		MountScript:     renderMountScript(cfg.Mounts),
 		InitScript:      renderInitScript(cfg.InitScripts),
+		ProxyPort:       opts.BearerProxyPort,
 	}
 	if err := tmpl.Execute(&buf, data); err != nil {
 		return "", fmt.Errorf("user-data を描画できない: %w", err)

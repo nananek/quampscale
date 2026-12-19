@@ -28,7 +28,7 @@
 
 ## ネットワーク制限
 
-- **採用: ゲスト内 nftables の uid マッチ (`meta skuid`) + 出力インターフェース `tailscale0` + tailnet 宛先範囲に限定**。`agent` のソケット出力を tailnet だけに通し、LAN / WAN / loopback を落とす。SSH は非 `tailscale0` からの 22 番を入力側で落とす。
+- **採用: ゲスト内 nftables の uid マッチ (`meta skuid`) で agent の IPv4/IPv6 出力を原則すべて drop**。agent は直接 tailnet / LAN / WAN へ出ず、bearer プロキシ設定時だけ guest loopback の `127.0.0.1:18080` を許可する。ホスト側プロキシとの実通信は vsock で、nftables の IP フィルタを通らない。SSH は非 `tailscale0` からの 22 番を入力側で落とす。
 - **却下: Landlock のネットワーク制限**。TCP の bind/connect をポート番号で絞るだけで、インターフェースや宛先 IP を指定できず、UDP/ICMP も対象外。
 - **却下: seccomp だけでインターフェース制限**。syscall 番号と引数の値しか見られず、`sockaddr` の中身や出力インターフェースを判定できない。
 - **却下: ネットワーク名前空間 + veth + tailscale の再配置**。この用途では veth と DNS の受け渡しが複雑になり、nftables の uid マッチで十分な水準の制限が得られる。
@@ -61,3 +61,12 @@
 - **採用: `init_scripts` を 1 つの bash スクリプトにまとめ、root 所有 0755 で置き、`su` で `agent` になって実行**。`HOME=/home/agent`、`/home/agent` をカレントにし、`set -euo pipefail` を付ける。
 - **採用: `ts_authkey` はゲストの 0600 ファイル経由で `tailscale up --auth-key=file:...` に渡し、成功後に削除**。コマンドライン引数や環境変数に載せない。未設定なら認証 URL をコンソールに出す。
 - **採用: Tailscale は `--accept-dns=true` とし、タグは `conf.yml` の `ts_tags` で指定する**。DNS は `openresolv` で設定する。ACL で指定したタグを付与できる権限が必要。
+
+## Bearer プロキシ
+
+- **採用: 実 bearer はホスト側に置き、ゲストには `Bearer REPLACE_HERE` を送らせる**。ゲスト（Muse）に秘密を見せずに、設定したサイトの認証を使えるようにするため。
+- **採用: ホスト側プロキシとゲストの通信に vsock を使う**。ホストの TCP ポートを開くとホスト上の他プロセスや他 VM から到達でき、Tailscale ACL の外側の穴になる。vhost-vsock-pci を追加し、ホスト側は AF_VSOCK の空きポート、ゲスト側は `socat` で `127.0.0.1:18080` から `VMADDR_CID_HOST:2` へ中継する。リスナは QEMU に割り当てた guest CID 以外からの接続を拒否する。
+- **却下: ホストの 127.0.0.1 TCP を QEMU user networking (`10.0.2.2`) で見せる**。ホスト loopback は他プロセスからも到達でき、ポートを隠すためにトークンが必要になる。vsock ならその VM のゲストからだけ到達できる。
+- **採用: ゲストの loopback 入口 `127.0.0.1:18080` だけを nftables で許可**。HTTP クライアント（Muse）は vsock を直接扱えないため、ゲスト root の `socat` が loopback TCP を vsock に中継する。loopback はゲスト外から到達できない。agent の出力はそれ以外すべて drop される。
+- **採用: 転送先は `conf.yml` の `bearer_proxies[].target` のホワイトリストのみ**。ホスト側プロキシは `/name/...` の先頭セグメントで設定済みサイトを選び、その `target` に固定して転送する。`Host` や絶対 URL では行き先を変えられず、上流の Tailscale ACL の影響下でも意図したサイト以外への中継を許さない。
+- **却下: 透過的なフォワードプロキシや HTTPS MITM**。CA をゲストに配布する必要があり、TLS ランタイムごとの trust store 差分と実装の攻撃面が増える。リバースプロキシなら上流 HTTPS の検証をホスト側プロキシが普通に行える。

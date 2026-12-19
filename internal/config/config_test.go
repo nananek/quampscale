@@ -145,3 +145,57 @@ func TestLoadMissingFile(t *testing.T) {
 		t.Fatalf("想定外のエラー: %v", err)
 	}
 }
+
+func TestLoadBearerProxies(t *testing.T) {
+	body := "agent_authorized_keys:\n  - " + testKey + `
+bearer_proxies:
+  - name: example
+    target: https://api.example.com
+    bearer: token-123
+  - name: local
+    target: http://127.0.0.1:8080/api
+    bearer: abc_def-456
+`
+	c, err := Load(writeConf(t, body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(c.BearerProxies) != 2 {
+		t.Fatalf("bearer_proxies = %+v", c.BearerProxies)
+	}
+	if c.BearerProxies[0].Name != "example" || c.BearerProxies[0].Target != "https://api.example.com" || c.BearerProxies[0].Bearer != "token-123" {
+		t.Fatalf("bearer_proxies[0] = %+v", c.BearerProxies[0])
+	}
+	if c.BearerProxies[1].Name != "local" || c.BearerProxies[1].Target != "http://127.0.0.1:8080/api" || c.BearerProxies[1].Bearer != "abc_def-456" {
+		t.Fatalf("bearer_proxies[1] = %+v", c.BearerProxies[1])
+	}
+}
+
+func TestLoadBearerProxyErrors(t *testing.T) {
+	cases := map[string]string{
+		"name 不正":     "bearer_proxies:\n  - name: Bad_Name\n    target: https://api.example.com\n    bearer: token\n",
+		"name 重複":     "bearer_proxies:\n  - name: a\n    target: https://api.example.com\n    bearer: token1\n  - name: a\n    target: https://api.example.com\n    bearer: token2\n",
+		"scheme 不正":   "bearer_proxies:\n  - name: a\n    target: ftp://api.example.com\n    bearer: token\n",
+		"host 無し":     "bearer_proxies:\n  - name: a\n    target: https:///path\n    bearer: token\n",
+		"userinfo 付き": "bearer_proxies:\n  - name: a\n    target: https://u:p@api.example.com\n    bearer: token\n",
+		"query 付き":    "bearer_proxies:\n  - name: a\n    target: https://api.example.com/?x=1\n    bearer: token\n",
+		"fragment 付き": "bearer_proxies:\n  - name: a\n    target: https://api.example.com/#frag\n    bearer: token\n",
+		"path に ..":   "bearer_proxies:\n  - name: a\n    target: https://api.example.com/a/../b\n    bearer: token\n",
+		"bearer 空":    "bearer_proxies:\n  - name: a\n    target: https://api.example.com\n    bearer: \"\"\n",
+		"bearer 空白":   "bearer_proxies:\n  - name: a\n    target: https://api.example.com\n    bearer: \"has space\"\n",
+		"bearer 改行":   "bearer_proxies:\n  - name: a\n    target: https://api.example.com\n    bearer: \"secret-bearer-value\\n\"\n",
+		"未知のフィールド":    "bearer_proxies:\n  - name: a\n    target: https://api.example.com\n    bearer: token\n    extra: 1\n",
+	}
+	for name, b := range cases {
+		t.Run(name, func(t *testing.T) {
+			body := "agent_authorized_keys:\n  - " + testKey + "\n" + b
+			_, err := Load(writeConf(t, body))
+			if err == nil {
+				t.Fatalf("エラーを期待した:\n%s", b)
+			}
+			if strings.Contains(err.Error(), "secret-bearer-value") {
+				t.Fatalf("エラーに bearer が入っている: %v", err)
+			}
+		})
+	}
+}

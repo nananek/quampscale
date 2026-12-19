@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -23,8 +24,9 @@ const (
 )
 
 var (
-	hostnameRE = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
-	tagRE      = regexp.MustCompile(`^tag:[a-z0-9][a-z0-9-]*$`)
+	hostnameRE   = regexp.MustCompile(`^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$`)
+	tagRE        = regexp.MustCompile(`^tag:[a-z0-9][a-z0-9-]*$`)
+	bearerNameRE = regexp.MustCompile(`^[a-z0-9][a-z0-9-]{0,31}$`)
 )
 
 // Strings は YAML で文字列 1 つまたは文字列のリストのどちらも受け付ける。
@@ -117,6 +119,14 @@ func (m *Mount) parseShort(s string) error {
 	return nil
 }
 
+// BearerProxy はホスト側プロキシで実 bearer に置き換えるサイト 1 件。
+// Target は唯一の上流オリジン (scheme://host[:port][/base]) で、これ以外へは転送しない。
+type BearerProxy struct {
+	Name   string `yaml:"name"`
+	Target string `yaml:"target"`
+	Bearer string `yaml:"bearer"`
+}
+
 // Config は conf.yml の中身。
 type Config struct {
 	Hostname            string  `yaml:"hostname"`
@@ -130,6 +140,9 @@ type Config struct {
 	Mounts []Mount `yaml:"mounts"`
 	// InitScripts は初回起動時に agent ユーザーとして実行する bash の断片。
 	InitScripts []string `yaml:"init_scripts"`
+	// BearerProxies はホスト側プロキシで実 bearer を差し替える許可サイトのリスト。
+	// bearer の実値はゲストの cloud-init には渡しない。
+	BearerProxies []BearerProxy `yaml:"bearer_proxies"`
 }
 
 // Load は conf.yml を読んで検証し、既定値を埋めた Config を返す。
@@ -182,6 +195,10 @@ func (c *Config) applyDefaults() {
 	for i := range c.TSTags {
 		c.TSTags[i] = strings.TrimSpace(c.TSTags[i])
 	}
+	for i := range c.BearerProxies {
+		c.BearerProxies[i].Name = strings.TrimSpace(c.BearerProxies[i].Name)
+		c.BearerProxies[i].Target = strings.TrimSpace(c.BearerProxies[i].Target)
+	}
 }
 
 // Validate は設定値を検査する。
@@ -225,6 +242,55 @@ func (c *Config) Validate() error {
 	}
 	if c.DiskGiB < 1 || c.DiskGiB > 4096 {
 		return fmt.Errorf("disk_gib は 1-4096 の範囲: %d", c.DiskGiB)
+	}
+	seenProxies := map[string]bool{}
+	for i, p := range c.BearerProxies {
+		if !bearerNameRE.MatchString(p.Name) {
+			return fmt.Errorf("bearer_proxies[%d].name が不正 (英小文字・数字・ハイフン 1-32 文字): %q", i, p.Name)
+		}
+		if seenProxies[p.Name] {
+			return fmt.Errorf("bearer_proxies の name が重複している: %q", p.Name)
+		}
+		seenProxies[p.Name] = true
+		if err := validateBearerProxyTarget(p.Target); err != nil {
+			return fmt.Errorf("bearer_proxies[%d].target: %w", i, err)
+		}
+		if p.Bearer == "" {
+			return fmt.Errorf("bearer_proxies[%d].bearer が空", i)
+		}
+		for _, r := range p.Bearer {
+			if r < 0x21 || r > 0x7e {
+				return fmt.Errorf("bearer_proxies[%d].bearer に使える文字は表示可能な ASCII (空白なし) だけ", i)
+			}
+		}
+	}
+	return nil
+}
+
+func validateBearerProxyTarget(raw string) error {
+	if raw == "" {
+		return errors.New("空")
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("URL として読めない: %w", err)
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "http" && scheme != "https" {
+		return errors.New("scheme は http か https")
+	}
+	if u.Opaque != "" || u.User != nil || u.Hostname() == "" {
+		return errors.New("scheme://host[:port][/base] の形式で書く")
+	}
+	if u.RawQuery != "" || u.ForceQuery || u.Fragment != "" {
+		return errors.New("target にクエリやフラグメントは書けない")
+	}
+	if u.Path != "" && u.Path != "/" {
+		for _, seg := range strings.Split(u.Path, "/") {
+			if seg == ".." || seg == "." {
+				return errors.New("target のパスに . や .. は書けない")
+			}
+		}
 	}
 	return nil
 }

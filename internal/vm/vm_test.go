@@ -18,6 +18,7 @@ func TestQemuArgv(t *testing.T) {
 			{Path: "/srv/quampscale/share", Tag: MountTag(0)},
 			{Path: "/srv/quampscale/ro,comma", Tag: MountTag(1), ReadOnly: true},
 		},
+		VsockGuestCID: 42,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -36,9 +37,25 @@ func TestQemuArgv(t *testing.T) {
 		"id=quampscale1,path=/srv/quampscale/ro,,comma,security_model=mapped-xattr,readonly=on",
 		"virtio-9p-pci,fsdev=quampscale0,mount_tag=quampscale0",
 		"virtio-9p-pci,fsdev=quampscale1,mount_tag=quampscale1",
+		"vhost-vsock-pci,guest-cid=42",
 	} {
 		if !strings.Contains(joined, want) {
 			t.Errorf("argv に %q が無い: %s", want, joined)
+		}
+	}
+}
+
+func TestQemuArgvWithoutVsock(t *testing.T) {
+	if _, err := os.Stat("/dev/kvm"); err != nil {
+		t.Skip("/dev/kvm が無い")
+	}
+	argv, err := QemuArgv(QemuOpts{Disk: "/tmp/disk.qcow2", Seed: "/tmp/seed.iso", CPUs: 1, MemMiB: 512})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, a := range argv {
+		if strings.Contains(a, "vhost-vsock") {
+			t.Fatalf("VsockGuestCID=0 なのに vsock device が入っている: %v", argv)
 		}
 	}
 }
